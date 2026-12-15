@@ -75,12 +75,12 @@ function rawBlobId(file, algorithm, buffer) {
 
 function verifyStatSettings(root, issues) {
   const checkStat = decoder.decode(git(root, 'config', '--null', '--default=default', '--get', 'core.checkStat'));
-  const trustCtime = decoder.decode(git(root, 'config', '--null', '--type=bool', '--default=true', '--get', 'core.trustctime'));
   if (checkStat.toLowerCase() !== 'default\0') {
     issues.push({ code: 'relaxed-git-stat', detail: 'core.checkStat' });
   }
-  if (trustCtime !== 'true\0') {
-    issues.push({ code: 'relaxed-git-stat', detail: 'core.trustctime' });
+  for (const detail of ['core.trustctime', 'core.fileMode']) {
+    const enabled = decoder.decode(git(root, 'config', '--null', '--type=bool', '--default=true', '--get', detail));
+    if (enabled !== 'true\0') issues.push({ code: 'relaxed-git-stat', detail });
   }
 }
 
@@ -142,6 +142,7 @@ export function readChangeSet(root, { base = 'origin/main', at, auditedAt, confi
   let digest = null;
   const auditChanges = [];
   const scopedWorktree = at === undefined && auditedAt !== undefined;
+  const verifyCheckout = at !== undefined || scopedWorktree;
   try {
     const checkedOut = commit(root, 'HEAD');
     refs.head = at === undefined ? checkedOut : commit(root, at);
@@ -152,7 +153,7 @@ export function readChangeSet(root, { base = 'origin/main', at, auditedAt, confi
     const bases = decoder.decode(git(root, 'merge-base', '--all', refs.base, refs.head)).trim().split('\n');
     if (bases.length !== 1) throw new Error('Ambiguous merge base.');
     [refs.mergeBase] = bases;
-    if (at !== undefined || scopedWorktree) verifyStatSettings(root, issues);
+    if (verifyCheckout) verifyStatSettings(root, issues);
 
     // Lowercase index tags mark assume-unchanged paths. S marks skip-worktree.
     const tracked = new Map();
@@ -163,6 +164,11 @@ export function readChangeSet(root, { base = 'origin/main', at, auditedAt, confi
       if (!isRepoPath(path)) throw new Error('Unexpected index path.');
       if (/^[a-zS]$/.test(tag)) issues.push({ code: 'incomplete-index', path });
       if (stage === '0' && ['100644', '100755'].includes(mode)) tracked.set(path, oid);
+      // Git can materialize a symlink as a file containing the link target.
+      if (verifyCheckout && stage === '0' && mode === '120000' &&
+          lstatSync(resolve(root, path), { throwIfNoEntry: false })?.isFile()) {
+        issues.push({ code: 'materialized-symlink', path });
+      }
       files.add(path);
     }
     const untracked = paths(git(root, 'ls-files', '--others', '--exclude-standard', '-z'));

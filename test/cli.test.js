@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -352,6 +352,84 @@ test('audited scope selects and fingerprints the raw bytes of covered CRLF edits
   write('lib.js', lf);
   assert.notEqual(json(...args).fingerprint, committed.fingerprint);
   assert.equal(json(...args, '--at', 'HEAD').mode, 'selected');
+});
+
+test('pinned and scoped plans fall back when Git ignores executable mode drift', (t) => {
+  const { root, git, write, json, selection, save } = scopedFixture(t);
+  const path = 'outside.sh';
+  const file = join(root, path);
+  write(path, '#!/bin/sh\nexit 0\n');
+  chmodSync(file, 0o755);
+  git('config', 'core.fileMode', 'true');
+  write('assets/value.json', '2');
+  write('other.test.js', "import assert from 'node:assert/strict'; import { statSync } from 'node:fs'; assert.equal(statSync(new URL('./outside.sh', import.meta.url)).mode & 0o111, 0o111);");
+  git('add', '.');
+  git('commit', '-qm', 'audit executable mode');
+  const audit = git('rev-parse', 'HEAD');
+  selection.scope.auditedAt = audit;
+  save();
+  const local = ['--base', audit];
+  const pinned = [...local, '--at', 'HEAD'];
+  write('lib.js', 'export const x = 2;');
+  git('commit', '-qam', 'change covered source');
+  assert.match(git('ls-files', '--stage', path), /^100755 /);
+  assert.equal(runNodeTests(root).status, 0);
+  assert.equal(json(...local).mode, 'selected');
+  assert.equal(json(...pinned).mode, 'selected');
+
+  const original = readFileSync(file);
+  git('config', 'core.fileMode', 'false');
+  chmodSync(file, 0o644);
+  assert.deepEqual(readFileSync(file), original);
+  assert.equal(git('diff', '--raw'), '');
+  assert.equal(git('status', '--porcelain'), '');
+  const stock = runNodeTests(root);
+  assert.equal(stock.status, 1, stock.stdout);
+  assert.match(stock.stdout, /not ok \d+ - other\.test\.js/);
+  for (const plan of [json(...local), json(...pinned)]) {
+    assert.equal(plan.mode, 'full');
+    assert.equal(plan.selectedChecks.length, plan.totalChecks);
+    assert.deepEqual(plan.fallback, [{ code: 'relaxed-git-stat', detail: 'core.fileMode' }]);
+  }
+  const scope = selection.scope;
+  delete selection.scope;
+  save();
+  assert.deepEqual(json(...pinned).fallback, [{ code: 'relaxed-git-stat', detail: 'core.fileMode' }]);
+  assert.ok(!json(...local).fallback.some(({ code }) => code === 'relaxed-git-stat'));
+
+  git('config', 'core.fileMode', 'true');
+  assert.match(git('diff', '--raw'), /100755 100644.+outside\.sh/);
+  selection.scope = scope;
+  save();
+  assert.deepEqual(json(...local).fallback, [{ code: 'scope-unknown-path', path }]);
+  assert.deepEqual(json(...pinned).fallback, [{ code: 'snapshot-worktree-dirty' }]);
+});
+
+test('pinned and scoped plans detect tracked symlinks materialized as regular files', (t) => {
+  const { root, git, write, json, selection, save } = scopedFixture(t);
+  const path = 'asset-link';
+  git('config', 'core.symlinks', 'true');
+  symlinkSync('lib.js', join(root, path));
+  git('add', path);
+  git('commit', '-qm', 'audit a tracked symlink');
+  const audit = git('rev-parse', 'HEAD');
+  selection.scope.auditedAt = audit;
+  save();
+  const args = ['--base', audit];
+  write('lib.js', 'export const x = 2;');
+  git('commit', '-qam', 'change covered source');
+  assert.equal(json(...args).mode, 'selected');
+  assert.equal(json(...args, '--at', 'HEAD').mode, 'selected');
+
+  git('config', 'core.symlinks', 'false');
+  rmSync(join(root, path));
+  write(path, 'lib.js');
+  assert.equal(git('diff', '--raw'), '');
+  assert.equal(git('status', '--porcelain'), '');
+  for (const plan of [json(...args), json(...args, '--at', 'HEAD')]) {
+    assert.equal(plan.mode, 'full');
+    assert.deepEqual(plan.fallback, [{ code: 'materialized-symlink', path }]);
+  }
 });
 
 test('audited scope resolves exact commits and ancestry with Git replacements disabled', (t) => {
@@ -993,10 +1071,17 @@ test('retains both sides of renames and deletions in Git plans', (t) => {
 });
 
 test('falls back for missing history and for index flags that hide edits', (t) => {
-  const { git, json } = fixture(t);
+  const { git, write, json } = fixture(t);
   assert.equal(json('--base', 'missing').fallback[0].code, 'incomplete-diff');
-  git('update-index', '--skip-worktree', 'lazy.js');
-  assert.deepEqual(json().fallback, [{ code: 'incomplete-index', path: 'lazy.js' }]);
+  for (const flag of ['assume-unchanged', 'skip-worktree']) {
+    git('update-index', `--${flag}`, 'lazy.js');
+    write('lazy.js', 'export default 2;');
+    assert.equal(git('diff', '--raw'), '');
+    assert.deepEqual(json().fallback, [{ code: 'incomplete-index', path: 'lazy.js' }]);
+    assert.deepEqual(json('--at', 'HEAD').fallback, [{ code: 'incomplete-index', path: 'lazy.js' }]);
+    write('lazy.js', 'export default 1;\n');
+    git('update-index', `--no-${flag}`, 'lazy.js');
+  }
 });
 
 test('falls back for a shallow checkout even with resolvable local refs', (t) => {
