@@ -1,0 +1,183 @@
+import { execFileSync } from 'node:child_process';
+import { closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { createHash } from 'node:crypto';
+import { fingerprint, isRepoPath } from './planner.js';
+
+const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const conversionAttributes = new Set(['text', 'crlf', 'eol', 'ident', 'filter', 'working-tree-encoding']);
+
+function runGit(root, args, input) {
+  return execFileSync('git', ['-c', 'core.fsmonitor=false', ...args], {
+    cwd: root,
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+    stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+    input,
+    maxBuffer: 64 * 1024 * 1024,
+  });
+}
+
+function git(root, ...args) {
+  return runGit(root, args);
+}
+
+function paths(output) {
+  const value = decoder.decode(output);
+  if (!value) return [];
+  if (!value.endsWith('\0')) throw new Error('Incomplete Git paths.');
+  return value.slice(0, -1).split('\0');
+}
+
+function parseDiff(output) {
+  const fields = paths(output);
+  const changes = [];
+  for (let i = 0; i < fields.length;) {
+    const header = /^:(\d{6}) (\d{6}) \w+ \w+ ([A-Z])\d*$/.exec(fields[i++]);
+    if (!header) throw new Error('Unexpected Git diff record.');
+    const [, oldMode, newMode, status] = header;
+    const twoPaths = status === 'R' || status === 'C';
+    const from = twoPaths ? fields[i++] : undefined;
+    const path = fields[i++];
+    if (!isRepoPath(path) || (twoPaths && !isRepoPath(from))) {
+      throw new Error('Unexpected Git diff path.');
+    }
+    const special = [oldMode, newMode].some((mode) => !['000000', '100644', '100755'].includes(mode));
+    changes.push({ status, path, from, special });
+  }
+  return changes;
+}
+
+export function repositoryRoot(start) {
+  return realpathSync(decoder.decode(git(start, 'rev-parse', '--show-toplevel')).replace(/\n$/, ''));
+}
+
+function diff(root, ...range) {
+  return git(root, 'diff', '--raw', '-z', '--no-abbrev', '--no-ext-diff', '--no-textconv',
+    '--ignore-submodules=none', '--find-renames', ...range, '--');
+}
+
+function commit(root, ref) {
+  return decoder.decode(git(root, 'rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`)).trim();
+}
+
+function rawBlobId(file, algorithm, buffer) {
+  const fd = openSync(file, 'r');
+  try {
+    const { size } = fstatSync(fd);
+    const hash = createHash(algorithm).update(`blob ${size}\0`);
+    let length;
+    while ((length = readSync(fd, buffer)) !== 0) hash.update(buffer.subarray(0, length));
+    return hash.digest('hex');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function verifySnapshotBytes(root, tracked, issues) {
+  if (!tracked.size) return;
+  const input = `${[...tracked.keys()].join('\0')}\0`;
+  const attributes = paths(runGit(root, ['check-attr', '--all', '--stdin', '-z'], input));
+  if (attributes.length % 3 !== 0) throw new Error('Incomplete Git attributes.');
+  const autocrlf = decoder.decode(git(root, 'config', '--default=false', '--get', 'core.autocrlf')).trim();
+  const candidates = new Set(/^(?:false|no|off|0)$/i.test(autocrlf) ? [] : tracked.keys());
+  for (let i = 0; i < attributes.length; i += 3) {
+    if (conversionAttributes.has(attributes[i + 1])) candidates.add(attributes[i]);
+  }
+  if (!candidates.size) return;
+  const algorithm = decoder.decode(git(root, 'rev-parse', '--show-object-format')).trim();
+  const buffer = Buffer.alloc(64 * 1024);
+  for (const path of candidates) {
+    const file = resolve(root, path);
+    if (!lstatSync(file, { throwIfNoEntry: false })?.isFile() || realpathSync(file) !== file ||
+        rawBlobId(file, algorithm, buffer) !== tracked.get(path)) {
+      issues.push({ code: 'snapshot-converted-bytes', path });
+    }
+  }
+}
+
+export function readChangeSet(root, { base = 'origin/main', at } = {}) {
+  const refs = {
+    mode: at === undefined ? 'worktree' : 'commit',
+    baseRef: base,
+    headRef: at ?? 'HEAD',
+    base: null,
+    head: null,
+    mergeBase: null,
+  };
+  const issues = [];
+  const changes = [];
+  const files = new Set();
+  let digest = null;
+  try {
+    const checkedOut = commit(root, 'HEAD');
+    refs.head = at === undefined ? checkedOut : commit(root, at);
+    refs.base = commit(root, base);
+    if (decoder.decode(git(root, 'rev-parse', '--is-shallow-repository')).trim() === 'true') {
+      issues.push({ code: 'shallow-history' });
+    }
+    const bases = decoder.decode(git(root, 'merge-base', '--all', refs.base, refs.head)).trim().split('\n');
+    if (bases.length !== 1) throw new Error('Ambiguous merge base.');
+    [refs.mergeBase] = bases;
+
+    // Lowercase index tags mark assume-unchanged paths. S marks skip-worktree.
+    const tracked = new Map();
+    for (const entry of paths(git(root, 'ls-files', '-v', '--stage', '-z'))) {
+      const record = /^([a-z]) (\d{6}) ([0-9a-f]+) ([0-3])\t([\s\S]*)$/i.exec(entry);
+      if (!record) throw new Error('Unexpected index record.');
+      const [, tag, mode, oid, stage, path] = record;
+      if (!isRepoPath(path)) throw new Error('Unexpected index path.');
+      if (/^[a-zS]$/.test(tag)) issues.push({ code: 'incomplete-index', path });
+      if (stage === '0' && ['100644', '100755'].includes(mode)) tracked.set(path, oid);
+      files.add(path);
+    }
+    const untracked = paths(git(root, 'ls-files', '--others', '--exclude-standard', '-z'));
+    for (const path of untracked) {
+      if (!isRepoPath(path)) throw new Error('Unexpected untracked path.');
+      files.add(path);
+    }
+    const committed = diff(root, refs.mergeBase, refs.head);
+    const staged = diff(root, '--cached', checkedOut);
+    const unstaged = diff(root);
+    if (at !== undefined && checkedOut !== refs.head) issues.push({ code: 'snapshot-not-checked-out' });
+    if (at !== undefined && (staged.length || unstaged.length || untracked.length)) {
+      issues.push({ code: 'snapshot-worktree-dirty' });
+    }
+    if (at !== undefined && !issues.length) verifySnapshotBytes(root, tracked, issues);
+    const workspaceBytes = new Set(untracked);
+    changes.push(...parseDiff(committed));
+    if (at === undefined) {
+      const unstagedChanges = parseDiff(unstaged);
+      changes.push(...parseDiff(staged), ...unstagedChanges);
+      for (const { path } of unstagedChanges) workspaceBytes.add(path);
+      for (const path of untracked) changes.push({ status: '?', path });
+    }
+
+    const fileDigests = [];
+    for (const path of [...new Set(changes.map((change) => change.path))].sort()) {
+      const file = resolve(root, path);
+      const info = lstatSync(file, { throwIfNoEntry: false });
+      if (!info) {
+        if (!changes.some((change) => change.path === path && change.status === 'D') &&
+            !changes.some((change) => change.from === path)) {
+          issues.push({ code: 'changed-file-missing', path });
+        }
+      } else if (info.isFile() && realpathSync(file) === file) {
+        if (at === undefined && workspaceBytes.has(path)) {
+          fileDigests.push([path, info.mode, createHash('sha256').update(readFileSync(file)).digest('hex')]);
+        }
+      } else {
+        issues.push({ code: 'special-file', path });
+      }
+    }
+    for (const change of changes) {
+      if (change.special) issues.push({ code: 'special-file', path: change.path });
+    }
+    digest = fingerprint([
+      committed.toString('base64'), staged.toString('base64'), unstaged.toString('base64'),
+      untracked, fileDigests,
+    ]);
+  } catch {
+    issues.push({ code: 'incomplete-diff' });
+  }
+  return { refs, changes, issues, digest, files };
+}

@@ -1,0 +1,206 @@
+import { createHash } from 'node:crypto';
+import { posix } from 'node:path';
+
+const byKey = (key) => (a, b) => a[key] < b[key] ? -1 : a[key] > b[key] ? 1 : 0;
+const reasonFields = ['code', 'path', 'from', 'detail', 'via'];
+
+export function fingerprint(value) {
+  const json = JSON.stringify(value, (_key, entry) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+    return Object.fromEntries(Object.keys(entry).sort().map((key) => [key, entry[key]]));
+  });
+  return createHash('sha256').update(json).digest('hex');
+}
+
+export function isRepoPath(path) {
+  return typeof path === 'string' && !path.includes('\0') &&
+    path.split('/').every((part) => part && part !== '.' && part !== '..' && part !== '.git');
+}
+
+function sortedReasons(reasons) {
+  const keyed = new Map(reasons.map((reason) => {
+    const ordered = Object.fromEntries(reasonFields.flatMap((field) =>
+      reason[field] === undefined ? [] : [[field, reason[field]]]));
+    return [JSON.stringify(ordered), ordered];
+  }));
+  return [...keyed.keys()].sort().map((key) => keyed.get(key));
+}
+
+function expectObject(value, label, keys) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) ||
+      Object.keys(value).some((key) => !keys.includes(key))) {
+    throw new Error(`Invalid ${label}.`);
+  }
+}
+
+function normalizeGlobs(globs, label) {
+  if (!Array.isArray(globs) || !globs.every(isRepoPath)) {
+    throw new Error(`Invalid ${label}. Use repository-relative glob patterns.`);
+  }
+  return [...new Set(globs)].sort();
+}
+
+function normalizeConfig(checks, policy) {
+  if (!Array.isArray(checks) || checks.length === 0) {
+    throw new Error('Provide a nonempty check inventory.');
+  }
+  const ids = new Set();
+  const inventory = checks.map((check) => {
+    expectObject(check, 'check', ['id', 'path', 'always']);
+    const { id, path, always = false } = check;
+    if (typeof id !== 'string' || id.trim() !== id || !id || ids.has(id) ||
+        !isRepoPath(path) || typeof always !== 'boolean') {
+      throw new Error('Each check needs a unique ID, a repository-relative path, and an optional boolean always.');
+    }
+    ids.add(id);
+    return { id, path, always };
+  }).sort(byKey('id'));
+
+  expectObject(policy, 'policy', ['readRules', 'fullSuiteOn']);
+  const { readRules = [], fullSuiteOn = [] } = policy;
+  if (!Array.isArray(readRules)) throw new Error('Invalid readRules.');
+  const rules = new Map();
+  for (const rule of readRules) {
+    expectObject(rule, 'read rule', ['glob', 'readers']);
+    const { glob, readers } = rule;
+    if (!isRepoPath(glob) || !Array.isArray(readers) || !readers.length || !readers.every(isRepoPath)) {
+      throw new Error('Each read rule needs a repository-relative glob and at least one reader path.');
+    }
+    rules.set(glob, new Set([...(rules.get(glob) ?? []), ...readers]));
+  }
+  return {
+    inventory,
+    rules: [...rules.keys()].sort().map((glob) => ({ glob, readers: [...rules.get(glob)].sort() })),
+    fullSuiteOn: normalizeGlobs(fullSuiteOn, 'fullSuiteOn'),
+  };
+}
+
+const riskyPaths = [
+  ['package-manifest', /(^|\/)package\.json$/i],
+  ['lockfile', /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|deno\.lock)$/i],
+  ['workflow', /^\.github\/workflows\//i],
+  ['selector-policy', /(^|\/)(auspex\.json|\.auspex(?:\.json|\/)|auspex\.config\.[^/]+|\.dependency-cruiser[^/]*|(?:ts|js)config[^/]*\.json|\.gitattributes|\.gitignore|\.gitmodules)/i],
+  ['shared-entrypoint', /\.html?$|(^|\/)boot(?:-loader)?\.[cm]?js$/i],
+  ['test-harness', /(^|\/)(?:(?:test|tests)\/(?:helpers|harness|setup|support)(?:\/|\.)|(?:test-harness|test-setup|test-utils|test-helpers)\.[cm]?js$)/i],
+];
+
+function changeReasons(changes, fullSuiteOn) {
+  const reasons = [];
+  for (const { status, path, from } of changes) {
+    if (status === 'R' || status === 'D') {
+      reasons.push({ code: status === 'R' ? 'rename' : 'deletion', path, from });
+    } else if (!['A', 'M', '?'].includes(status)) {
+      reasons.push({ code: 'unsupported-change', path, from, detail: status });
+    }
+    for (const changedPath of [path, from].filter(Boolean)) {
+      for (const [code, pattern] of riskyPaths) {
+        if (pattern.test(changedPath)) reasons.push({ code, path: changedPath });
+      }
+      for (const glob of fullSuiteOn) {
+        if (posix.matchesGlob(changedPath, glob)) {
+          reasons.push({ code: 'policy-full-suite', path: changedPath, detail: glob });
+        }
+      }
+    }
+  }
+  return reasons;
+}
+
+function reverseEdges(edges) {
+  const reverse = new Map();
+  for (const [reader, dependency] of edges) {
+    if (!reverse.has(dependency)) reverse.set(dependency, new Set());
+    reverse.get(dependency).add(reader);
+  }
+  return reverse;
+}
+
+function reachChecks(start, reverse, checksByPath) {
+  const queue = [start];
+  const previous = new Map([[start, null]]);
+  const found = [];
+  for (const path of queue) {
+    for (const check of checksByPath.get(path) ?? []) {
+      const via = [];
+      for (let step = path; step !== null; step = previous.get(step)) via.push(step);
+      found.push([check, via]);
+    }
+    for (const reader of [...(reverse.get(path) ?? [])].sort()) {
+      if (previous.has(reader)) continue;
+      previous.set(reader, path);
+      queue.push(reader);
+    }
+  }
+  return found;
+}
+
+// Each provider can supply repository-relative [reader, dependency] edges and
+// must report gaps in its analysis in issues.
+export function createPlan({ changeSet, checks, providers, policy = {} }) {
+  const { inventory, rules, fullSuiteOn } = normalizeConfig(checks, policy);
+  const { changes, refs, issues, digest } = changeSet;
+  const fallback = [...issues, ...changeReasons(changes, fullSuiteOn)];
+  if (!providers.length && !fallback.length) fallback.push({ code: 'missing-provider' });
+  const edges = [];
+  for (const provider of providers) {
+    edges.push(...provider.edges);
+    fallback.push(...provider.issues);
+  }
+
+  const reverse = reverseEdges(edges);
+  const checksByPath = new Map();
+  const selected = new Map();
+  for (const check of inventory) {
+    if (!checksByPath.has(check.path)) checksByPath.set(check.path, []);
+    checksByPath.get(check.path).push(check);
+    if (check.always) selected.set(check.id, [{ code: 'always-run' }]);
+  }
+
+  if (!fallback.length) {
+    for (const path of [...new Set(changes.map((change) => change.path))].sort()) {
+      let mapped = false;
+      for (const [check, via] of reachChecks(path, reverse, checksByPath)) {
+        addReason(check.id, { code: via.length === 1 ? 'changed-check' : 'import', path, via });
+        mapped = true;
+      }
+      for (const { glob, readers } of rules) {
+        if (!posix.matchesGlob(path, glob)) continue;
+        for (const reader of readers) {
+          const matches = reachChecks(reader, reverse, checksByPath);
+          if (!matches.length) fallback.push({ code: 'unmapped-read', path, from: reader, detail: glob });
+          for (const [check, via] of matches) {
+            addReason(check.id, { code: 'read-rule', path, detail: glob, via: [...via, path] });
+            mapped = true;
+          }
+        }
+      }
+      if (!mapped) fallback.push({ code: 'unmapped-change', path });
+    }
+  }
+
+  function addReason(id, reason) {
+    if (!selected.has(id)) selected.set(id, []);
+    selected.get(id).push(reason);
+  }
+
+  const causes = sortedReasons(fallback);
+  const selectedChecks = inventory
+    .filter(({ id }) => causes.length || selected.has(id))
+    .map(({ id, path }) => ({
+      id, path,
+      reasons: causes.length ? [{ code: 'full-suite' }] : sortedReasons(selected.get(id)),
+    }));
+  return {
+    version: 1,
+    refs: Object.fromEntries(Object.entries(refs).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)),
+    fingerprint: fingerprint([
+      1, refs, digest, process.version, inventory, rules, fullSuiteOn,
+      providers.map(({ version }) => version).sort(), edges.map((edge) => JSON.stringify(edge)).sort(),
+      selectedChecks, causes,
+    ]),
+    mode: causes.length ? 'full' : 'selected',
+    totalChecks: inventory.length,
+    fallback: causes,
+    selectedChecks,
+  };
+}

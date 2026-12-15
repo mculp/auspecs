@@ -4,7 +4,33 @@ Auspex is one planner that picks the tests a change can affect for local runs an
 
 Local runs and CI both pay for tests a change cannot affect. Auspex aims to reduce that cost with deterministic plans, a reason for every selection, full-suite fallback on uncertainty, shadow mode before trust, and runner-agnostic adapters.
 
-Status: design stage. Nothing is built.
+The planner core and Node import provider are available for local plans. Runner adapters and CI are future work.
+
+## Plan Node checks
+
+Use Node.js 22.20+ on the Node 22 line, Node 24, or Node 26 and later. Run `npm ci` in Auspex, then give the CLI a complete inventory for the target repository. For example, an `auspex.json` in that repository could contain
+
+```json
+{
+  "checks": [
+    { "id": "stats", "path": "test/stats.test.js" },
+    { "id": "smoke", "path": "test/smoke.test.js", "always": true }
+  ],
+  "policy": {
+    "readRules": [{ "glob": "fixtures/**/*.json", "readers": ["src/stats.js"] }],
+    "fullSuiteOn": ["test/setup.js"]
+  }
+}
+```
+
+```sh
+node bin/auspex.js --root /path/to/repo --dry
+node bin/auspex.js --root /path/to/repo --json
+```
+
+By default the CLI uses the merge base with `origin/main` and includes committed, staged, unstaged, and non-ignored untracked changes. Use `--base REF` to pick another base, `--config FILE` to pick another inventory and policy file, or `--at REF` to plan for the matching clean checkout. Pinned mode falls back when a Git conversion leaves raw checkout bytes different from the indexed blob. Both output modes report selections and fallback reasons. A successful command means it produced a plan.
+
+The Node provider follows static imports and re-exports, literal dynamic imports, and direct literal CommonJS calls. It checks local targets and workspace links with Node's default resolvers. Ordinary Node built-ins need no local edge. Loading or re-exporting the `module` or `process` built-in triggers a full-suite plan, as do opaque installed packages, indirect loader access, and Node startup settings such as `NODE_OPTIONS`. The inventory owner supplies read rules for filesystem reads, assets, and shared configuration, and full-suite rules for generated dependencies and repository-specific setup. Run `npm test` to verify the planner and CLI.
 
 - [Design](docs/design.md)
 - [Validation](docs/validation.md)
