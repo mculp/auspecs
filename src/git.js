@@ -8,7 +8,7 @@ const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const conversionAttributes = new Set(['text', 'crlf', 'eol', 'ident', 'filter', 'working-tree-encoding']);
 
 function runGit(root, args, input) {
-  return execFileSync('git', ['-c', 'core.fsmonitor=false', ...args], {
+  return execFileSync('git', ['--no-replace-objects', '-c', 'core.fsmonitor=false', ...args], {
     cwd: root,
     env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
     stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
@@ -73,7 +73,18 @@ function rawBlobId(file, algorithm, buffer) {
   }
 }
 
-function verifySnapshotBytes(root, tracked, issues) {
+function verifyStatSettings(root, issues) {
+  const checkStat = decoder.decode(git(root, 'config', '--null', '--default=default', '--get', 'core.checkStat'));
+  if (checkStat.toLowerCase() !== 'default\0') {
+    issues.push({ code: 'relaxed-git-stat', detail: 'core.checkStat' });
+  }
+  for (const detail of ['core.trustctime', 'core.fileMode']) {
+    const enabled = decoder.decode(git(root, 'config', '--null', '--type=bool', '--default=true', '--get', detail));
+    if (enabled !== 'true\0') issues.push({ code: 'relaxed-git-stat', detail });
+  }
+}
+
+function verifyCheckoutBytes(root, tracked, issues, code, changedBytes = new Set()) {
   if (!tracked.size) return;
   const input = `${[...tracked.keys()].join('\0')}\0`;
   const attributes = paths(runGit(root, ['check-attr', '--all', '--stdin', '-z'], input));
@@ -87,15 +98,36 @@ function verifySnapshotBytes(root, tracked, issues) {
   const algorithm = decoder.decode(git(root, 'rev-parse', '--show-object-format')).trim();
   const buffer = Buffer.alloc(64 * 1024);
   for (const path of candidates) {
+    if (changedBytes.has(path)) continue;
     const file = resolve(root, path);
     if (!lstatSync(file, { throwIfNoEntry: false })?.isFile() || realpathSync(file) !== file ||
         rawBlobId(file, algorithm, buffer) !== tracked.get(path)) {
-      issues.push({ code: 'snapshot-converted-bytes', path });
+      issues.push({ code, path });
     }
   }
 }
 
-export function readChangeSet(root, { base = 'origin/main', at } = {}) {
+function verifyAuditConfig(root, { auditedAt, head, configPath, tracked, changes, auditChanges, issues }) {
+  if (!configPath || changes.some(({ path, from }) => path === configPath || from === configPath)) return;
+  const history = decoder.decode(git(root, 'log', '--full-history', '-m',
+    '--no-patch', '--no-notes', '--no-show-signature', '--format=%H %P',
+    `${auditedAt}..${head}`, '--', `:(literal)${configPath}`)).trim();
+  const [entry, ...others] = history ? history.split('\n') : [];
+  const parents = entry?.split(' ').slice(1) ?? [];
+  const index = auditChanges.findIndex(({ path }) => path === configPath);
+  const recorded = auditChanges[index];
+  if (tracked.has(configPath) && !history && !recorded) return;
+  // A path-limited full history checks each merge against its parents and
+  // retains intervening edits even if the final tree restores the same bytes.
+  if (tracked.has(configPath) && parents.length === 1 && parents[0] === auditedAt && !others.length &&
+      recorded?.status === 'A' && !recorded.special && !recorded.from) {
+    auditChanges.splice(index, 1);
+    return;
+  }
+  issues.push({ code: 'scope-audit-drift', path: configPath, detail: auditedAt });
+}
+
+export function readChangeSet(root, { base = 'origin/main', at, auditedAt, configPath } = {}) {
   const refs = {
     mode: at === undefined ? 'worktree' : 'commit',
     baseRef: base,
@@ -108,6 +140,9 @@ export function readChangeSet(root, { base = 'origin/main', at } = {}) {
   const changes = [];
   const files = new Set();
   let digest = null;
+  const auditChanges = [];
+  const scopedWorktree = at === undefined && auditedAt !== undefined;
+  const verifyCheckout = at !== undefined || scopedWorktree;
   try {
     const checkedOut = commit(root, 'HEAD');
     refs.head = at === undefined ? checkedOut : commit(root, at);
@@ -118,6 +153,7 @@ export function readChangeSet(root, { base = 'origin/main', at } = {}) {
     const bases = decoder.decode(git(root, 'merge-base', '--all', refs.base, refs.head)).trim().split('\n');
     if (bases.length !== 1) throw new Error('Ambiguous merge base.');
     [refs.mergeBase] = bases;
+    if (verifyCheckout) verifyStatSettings(root, issues);
 
     // Lowercase index tags mark assume-unchanged paths. S marks skip-worktree.
     const tracked = new Map();
@@ -128,6 +164,11 @@ export function readChangeSet(root, { base = 'origin/main', at } = {}) {
       if (!isRepoPath(path)) throw new Error('Unexpected index path.');
       if (/^[a-zS]$/.test(tag)) issues.push({ code: 'incomplete-index', path });
       if (stage === '0' && ['100644', '100755'].includes(mode)) tracked.set(path, oid);
+      // Git can materialize a symlink as a file containing the link target.
+      if (verifyCheckout && stage === '0' && mode === '120000' &&
+          lstatSync(resolve(root, path), { throwIfNoEntry: false })?.isFile()) {
+        issues.push({ code: 'materialized-symlink', path });
+      }
       files.add(path);
     }
     const untracked = paths(git(root, 'ls-files', '--others', '--exclude-standard', '-z'));
@@ -142,18 +183,40 @@ export function readChangeSet(root, { base = 'origin/main', at } = {}) {
     if (at !== undefined && (staged.length || unstaged.length || untracked.length)) {
       issues.push({ code: 'snapshot-worktree-dirty' });
     }
-    if (at !== undefined && !issues.length) verifySnapshotBytes(root, tracked, issues);
+    if (at !== undefined && !issues.length) verifyCheckoutBytes(root, tracked, issues, 'snapshot-converted-bytes');
     const workspaceBytes = new Set(untracked);
     changes.push(...parseDiff(committed));
+    const workspaceChanges = [];
     if (at === undefined) {
       const unstagedChanges = parseDiff(unstaged);
-      changes.push(...parseDiff(staged), ...unstagedChanges);
+      workspaceChanges.push(...parseDiff(staged), ...unstagedChanges);
       for (const { path } of unstagedChanges) workspaceBytes.add(path);
-      for (const path of untracked) changes.push({ status: '?', path });
+      for (const path of untracked) workspaceChanges.push({ status: '?', path });
+    }
+    changes.push(...workspaceChanges);
+    const changedPaths = new Set(changes.map(({ path }) => path));
+    if (scopedWorktree) {
+      // The runner sees the checkout even when Git recorded normalized bytes
+      // in the index or commit. Hash requested files before trusting them.
+      for (const path of changedPaths) workspaceBytes.add(path);
+      if (!issues.length) verifyCheckoutBytes(root, tracked, issues, 'worktree-converted-bytes', workspaceBytes);
+    }
+
+    let auditDiff;
+    if (auditedAt !== undefined) {
+      try {
+        if (commit(root, auditedAt) !== auditedAt) throw new Error('Expected a full audit commit ID.');
+        git(root, 'merge-base', '--is-ancestor', auditedAt, refs.head);
+        auditDiff = diff(root, auditedAt, refs.head);
+        auditChanges.push(...parseDiff(auditDiff), ...workspaceChanges);
+        verifyAuditConfig(root, { auditedAt, head: refs.head, configPath, tracked, changes, auditChanges, issues });
+      } catch {
+        issues.push({ code: 'scope-audit-unavailable', detail: auditedAt });
+      }
     }
 
     const fileDigests = [];
-    for (const path of [...new Set(changes.map((change) => change.path))].sort()) {
+    for (const path of [...changedPaths].sort()) {
       const file = resolve(root, path);
       const info = lstatSync(file, { throwIfNoEntry: false });
       if (!info) {
@@ -174,10 +237,10 @@ export function readChangeSet(root, { base = 'origin/main', at } = {}) {
     }
     digest = fingerprint([
       committed.toString('base64'), staged.toString('base64'), unstaged.toString('base64'),
-      untracked, fileDigests,
+      untracked, fileDigests, ...(auditDiff ? [auditDiff.toString('base64')] : []),
     ]);
   } catch {
     issues.push({ code: 'incomplete-diff' });
   }
-  return { refs, changes, issues, digest, files };
+  return { refs, changes, issues, digest, files, ...(auditedAt !== undefined && { auditChanges }) };
 }

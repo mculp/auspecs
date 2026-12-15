@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
 
 const byKey = (key) => (a, b) => a[key] < b[key] ? -1 : a[key] > b[key] ? 1 : 0;
-const reasonFields = ['code', 'path', 'from', 'detail', 'via'];
+const reasonFields = ['code', 'path', 'from', 'detail', 'via', 'checks'];
 
 export function fingerprint(value) {
   const json = JSON.stringify(value, (_key, entry) => {
@@ -136,7 +136,7 @@ function reachChecks(start, reverse, checksByPath) {
 
 // Each provider can supply repository-relative [reader, dependency] edges and
 // must report gaps in its analysis in issues.
-export function createPlan({ changeSet, checks, providers, policy = {} }) {
+export function createPlan({ changeSet, checks, providers, policy = {}, scope }) {
   const { inventory, rules, fullSuiteOn } = normalizeConfig(checks, policy);
   const { changes, refs, issues, digest } = changeSet;
   const fallback = [...issues, ...changeReasons(changes, fullSuiteOn)];
@@ -148,6 +148,9 @@ export function createPlan({ changeSet, checks, providers, policy = {} }) {
   }
 
   const reverse = reverseEdges(edges);
+  const potentialReverse = scope && reverseEdges(providers.flatMap(({ potentialEdges = [] }) => potentialEdges));
+  const readCandidates = scope && reverseEdges(providers.flatMap(({ potentialReads = [] }) => potentialReads));
+  const alwaysPaths = new Set(inventory.filter(({ always }) => always).map(({ path }) => path));
   const checksByPath = new Map();
   const selected = new Map();
   for (const check of inventory) {
@@ -158,23 +161,41 @@ export function createPlan({ changeSet, checks, providers, policy = {} }) {
 
   if (!fallback.length) {
     for (const path of [...new Set(changes.map((change) => change.path))].sort()) {
-      let mapped = false;
+      const reached = new Set();
+      const readRoots = [];
       for (const [check, via] of reachChecks(path, reverse, checksByPath)) {
         addReason(check.id, { code: via.length === 1 ? 'changed-check' : 'import', path, via });
-        mapped = true;
+        reached.add(check.path);
       }
       for (const { glob, readers } of rules) {
         if (!posix.matchesGlob(path, glob)) continue;
+        readRoots.push(...readers);
         for (const reader of readers) {
           const matches = reachChecks(reader, reverse, checksByPath);
           if (!matches.length) fallback.push({ code: 'unmapped-read', path, from: reader, detail: glob });
           for (const [check, via] of matches) {
             addReason(check.id, { code: 'read-rule', path, detail: glob, via: [...via, path] });
-            mapped = true;
+            reached.add(check.path);
           }
         }
       }
-      if (!mapped) fallback.push({ code: 'unmapped-change', path });
+      if (potentialReverse) {
+        const declared = new Set(scope.impacts.get(path));
+        for (const checkPath of declared) {
+          if (!alwaysPaths.has(checkPath) && !reached.has(checkPath)) {
+            fallback.push({ code: 'scope-unverified-impact', path, from: checkPath });
+          }
+        }
+        for (const start of new Set([path, ...readRoots, ...(readCandidates.get(path) ?? [])])) {
+          for (const [check, via] of reachChecks(start, potentialReverse, checksByPath)) {
+            if (!check.always && !declared.has(check.path)) {
+              fallback.push({ code: 'scope-undeclared-impact', path, from: check.path,
+                via: start === path ? via : [...via, path] });
+            }
+          }
+        }
+      }
+      if (!reached.size) fallback.push({ code: 'unmapped-change', path });
     }
   }
 
@@ -190,17 +211,26 @@ export function createPlan({ changeSet, checks, providers, policy = {} }) {
       id, path,
       reasons: causes.length ? [{ code: 'full-suite' }] : sortedReasons(selected.get(id)),
     }));
+  const scopedAudit = scope && {
+    version: 1,
+    auditedAt: scope.auditedAt,
+    outsideScope: sortedReasons(providers.flatMap(({ outsideScope = [] }) => outsideScope).map((reason) => {
+      const matches = reachChecks(reason.from ?? reason.path, potentialReverse, checksByPath);
+      return { ...reason, checks: [...new Set(matches.map(([check]) => check.path))].sort() };
+    })),
+  };
   return {
     version: 1,
     refs: Object.fromEntries(Object.entries(refs).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)),
     fingerprint: fingerprint([
       1, refs, digest, process.version, inventory, rules, fullSuiteOn,
       providers.map(({ version }) => version).sort(), edges.map((edge) => JSON.stringify(edge)).sort(),
-      selectedChecks, causes,
+      selectedChecks, causes, ...(scopedAudit ? [scopedAudit] : []),
     ]),
     mode: causes.length ? 'full' : 'selected',
     totalChecks: inventory.length,
     fallback: causes,
     selectedChecks,
+    ...(scopedAudit && { scope: scopedAudit }),
   };
 }
