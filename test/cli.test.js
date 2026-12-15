@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -118,6 +118,74 @@ function inventory(config, ...paths) {
   writeFileSync(config, JSON.stringify({ checks: paths.map((path) => ({ id: path, path })) }));
 }
 
+function runtimePlan(root, config, flags, options) {
+  return JSON.parse(execFileSync(process.execPath, [...flags, cli, '--root', root, '--config', config, '--base', 'HEAD', '--json'], options));
+}
+
+test('falls back before resolving package conditions under custom Node options', (t) => {
+  const { root, config, git, write, json } = fixture(t);
+  write('package.json', '{"imports":{"#value":{"development":"./dev.mjs","default":"./normal.mjs"}}}');
+  write('dev.mjs', 'export default 1;');
+  write('normal.mjs', 'export default 1;');
+  write('direct.test.mjs', "import './dev.mjs';");
+  write('consumer.test.mjs', "import assert from 'node:assert/strict'; import value from '#value'; assert.equal(value, 1);");
+  inventory(config, 'consumer.test.mjs', 'direct.test.mjs', 'other.test.js');
+  git('add', '.');
+  git('commit', '-qm', 'package conditions fixture');
+  const cases = [
+    { flags: ['--conditions', 'development'], inherited: '' },
+    { flags: [], inherited: '"--conditions=development"' },
+  ];
+  for (const { flags, inherited } of cases) {
+    const options = { cwd: root, encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: inherited } };
+    write('dev.mjs', 'export default 1;');
+    assert.equal(spawnSync(process.execPath, [...flags, 'consumer.test.mjs'], options).status, 0);
+    write('dev.mjs', 'export default 2;');
+    assert.match(spawnSync(process.execPath, [...flags, 'consumer.test.mjs'], options).stderr, /AssertionError/);
+    const plan = runtimePlan(root, config, flags, options);
+    assert.equal(plan.mode, 'full');
+    assert.equal(plan.selectedChecks.length, 3);
+    assert.deepEqual(plan.fallback, [{ code: 'custom-node-resolution' }]);
+  }
+  assert.deepEqual(json('--base', 'HEAD').selectedChecks.map(({ path }) => path), ['direct.test.mjs']);
+  const env = { ...process.env, NODE_ENV: 'development' };
+  assert.equal(runtimePlan(root, config, [], { env }).mode, 'selected');
+  assert.deepEqual(runtimePlan(root, config, [], { env: { ...env, NODE_PATH: root } }).fallback,
+    [{ code: 'custom-node-resolution' }]);
+});
+
+test('falls back for symlink preservation passed through Node flags and inherited options', (t) => {
+  const { root, config, git, write, json } = fixture(t);
+  write('.gitignore', '/links/bridge.mjs\n');
+  write('src/bridge.mjs', "export { default } from './value.mjs';");
+  write('src/value.mjs', 'export default 1;');
+  write('links/value.mjs', 'export default 1;');
+  write('direct.test.mjs', "import './links/value.mjs';");
+  write('consumer.test.mjs', "import assert from 'node:assert/strict'; import value from './links/bridge.mjs'; assert.equal(value, 1);");
+  symlinkSync(join(root, 'src/bridge.mjs'), join(root, 'links/bridge.mjs'));
+  inventory(config, 'consumer.test.mjs', 'direct.test.mjs', 'other.test.js');
+  git('add', '.');
+  git('commit', '-qm', 'symlink resolution fixture');
+  for (const [flags, env] of [
+    [['--preserve-symlinks'], {}],
+    [['--preserve_symlinks'], {}],
+    [[], { NODE_OPTIONS: '"--preserve-symlinks"' }],
+    [[], { NODE_OPTIONS: '"--preserve_symlinks"' }],
+    [[], { NODE_PRESERVE_SYMLINKS: '1' }],
+  ]) {
+    const options = { cwd: root, encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: '', ...env } };
+    write('links/value.mjs', 'export default 1;');
+    assert.equal(spawnSync(process.execPath, [...flags, 'consumer.test.mjs'], options).status, 0);
+    write('links/value.mjs', 'export default 2;');
+    assert.match(spawnSync(process.execPath, [...flags, 'consumer.test.mjs'], options).stderr, /AssertionError/);
+    const plan = runtimePlan(root, config, flags, options);
+    assert.equal(plan.mode, 'full');
+    assert.equal(plan.selectedChecks.length, 3);
+    assert.deepEqual(plan.fallback, [{ code: 'custom-node-resolution' }]);
+  }
+  assert.deepEqual(json('--base', 'HEAD').selectedChecks.map(({ path }) => path), ['direct.test.mjs']);
+});
+
 for (const [label, consumer, direct, filename] of [
   ['workspace require', "require('local-dep')", "require('./packages/local-dep/actual.cjs')", 'consumer.test.cjs'],
   ['workspace import', "await import('local-dep')", "await import('./packages/local-dep/actual.cjs')", 'consumer.test.mjs'],
@@ -176,6 +244,9 @@ test('preserves pruning for a Node-verified workspace edge', (t) => {
 test('preserves pruning when an installed external package has separate entry points', (t) => {
   const { config, git, write, json } = fixture(t);
   write('.gitignore', '/node_modules/\n');
+  write('package.json', '{"type":"module","workspaces":["packages/*"]}');
+  write('packages/unlinked/package.json', '{"name":"unlinked","main":"./index.js"}');
+  write('packages/unlinked/index.js', 'export default 1;');
   write('node_modules/ext-dep/package.json', '{"name":"ext-dep","main":"./legacy.cjs","exports":"./actual.mjs"}');
   write('node_modules/ext-dep/legacy.cjs', 'module.exports = 7;');
   write('node_modules/ext-dep/actual.mjs', 'export default 1;');
@@ -189,10 +260,52 @@ test('preserves pruning when an installed external package has separate entry po
   assert.deepEqual(result.selectedChecks.map(({ path }) => path), ['app.test.js']);
 });
 
+for (const [label, transitive] of [['root workspace peer', false], ['nested undeclared link', true]]) {
+  test(`falls back when an opaque installed package can load a ${label}`, (t) => {
+    const { root, config, git, write, json } = fixture(t);
+    const installed = 'node_modules/external-plugin';
+    const workspace = 'packages/workspace-dep';
+    const peerLink = transitive ? `${installed}/node_modules/bridge/node_modules/workspace-dep` : 'node_modules/workspace-dep';
+    write('.gitignore', '/node_modules/\n');
+    if (!transitive) write('package.json', '{"private":true,"workspaces":["packages/*"]}');
+    write(`${workspace}/package.json`, '{"name":"workspace-dep","main":"./value.cjs"}');
+    write(`${workspace}/value.cjs`, 'module.exports = 1;');
+    write(`${installed}/package.json`, JSON.stringify({
+      name: 'external-plugin', main: './entry.cjs', exports: './entry.cjs',
+      ...(transitive ? {} : { peerDependencies: { 'workspace-dep': '*' } }),
+    }));
+    write(`${installed}/entry.cjs`, transitive
+      ? "module.exports = require('bridge');" : "module.exports = require('workspace-dep');");
+    if (transitive) {
+      write(`${installed}/node_modules/bridge/index.js`, "module.exports = require('workspace-dep');");
+    }
+    mkdirSync(dirname(join(root, peerLink)), { recursive: true });
+    symlinkSync(join(root, workspace), join(root, peerLink), 'junction');
+    write('direct.test.cjs', `require('./${workspace}/value.cjs');`);
+    write('consumer.test.cjs', "require('node:assert/strict').equal(require('external-plugin'), 1);");
+    inventory(config, 'consumer.test.cjs', 'direct.test.cjs', 'other.test.js');
+    git('add', '.');
+    git('commit', '-qm', 'workspace exposure fixture');
+    assert.equal(spawnSync(process.execPath, ['consumer.test.cjs'], { cwd: root }).status, 0);
+    write(`${workspace}/value.cjs`, 'module.exports = 2;');
+    assert.match(spawnSync(process.execPath, ['consumer.test.cjs'], { cwd: root, encoding: 'utf8' }).stderr, /AssertionError/);
+    const result = json('--base', 'HEAD');
+    assert.equal(result.mode, 'full');
+    assert.deepEqual(result.selectedChecks.map(({ path }) => path), ['consumer.test.cjs', 'direct.test.cjs', 'other.test.js']);
+    assert.deepEqual(result.fallback,
+      [{ code: 'unverified-workspace-dependency', path: 'consumer.test.cjs', detail: 'external-plugin' }]);
+  });
+}
+
 for (const [label, createLoader, actual, extension] of [
   ['an aliased named factory', "import { createRequire as factory } from 'node:module'; const load = factory(import.meta.url);", 'value.cjs', 'mjs'],
   ['a namespace factory with an altered base', "import * as Module from 'node:module'; const load = Module.createRequire(new URL('./sub/check.cjs', import.meta.url));", 'sub/value.cjs', 'mjs'],
   ['a destructured CommonJS factory', "const { createRequire: factory } = require('module'); const load = factory(__filename);", 'value.cjs', 'cjs'],
+  ['a destructured process loader', "const { getBuiltinModule: get } = process; const load = get('node:module').createRequire(import.meta.url);", 'value.cjs', 'mjs'],
+  ['an aliased process object with a computed method name', "const proc = process; const key = 'getBuiltinModule'; const load = proc[key]('module').createRequire(import.meta.url);", 'value.cjs', 'mjs'],
+  ['computed access through the global object', "const key = 'process'; const target = 'node:module'; const load = globalThis[key].getBuiltinModule(target).createRequire(import.meta.url);", 'value.cjs', 'mjs'],
+  ['a dynamic built-in request on the process object', "const target = 'node:module'; const load = process.getBuiltinModule(target).createRequire(import.meta.url);", 'value.cjs', 'mjs'],
+  ['an aliased named node:process import', "import { getBuiltinModule as get } from 'node:process'; const load = get('module').createRequire(import.meta.url);", 'value.cjs', 'mjs'],
 ]) {
   test(`falls back on ${label} with an already mapped dependency`, (t) => {
     const { root, config, git, write, json } = fixture(t);
@@ -319,7 +432,7 @@ test('editing the active selector falls back only in the checkout running it', (
 });
 
 test('uses full suite when a nested active policy file already mapped to a check changes', (t) => {
-  const { write, run, git } = fixture(t);
+  const { root, write, run, git } = fixture(t);
   const cfg = 'config/selection.json';
   write('app.test.js', "import cfg from './config/selection.json' with { type: 'json' }; void cfg;");
   const checks = [{ id: 'app', path: 'app.test.js' }, { id: 'other', path: 'other.test.js' }];
@@ -331,6 +444,18 @@ test('uses full suite when a nested active policy file already mapped to a check
   assert.equal(result.mode, 'full');
   assert.deepEqual(result.fallback, [{ code: 'selector-policy', path: cfg }]);
   assert.deepEqual(result.selectedChecks.map(({ id }) => id), ['app', 'other']);
+
+  const uppercase = join(root, 'CONFIG/SELECTION.JSON');
+  // Use a file-identity alias even on a case-sensitive filesystem.
+  const alias = existsSync(uppercase) ? uppercase : join(dirname(root), 'SELECTION.JSON');
+  if (alias !== uppercase) linkSync(join(root, cfg), alias);
+  const aliased = JSON.parse(run('--json', '--base', 'HEAD', '--config', alias));
+  assert.deepEqual(aliased, result);
+  const distinct = join(dirname(root), 'distinct.json');
+  writeFileSync(distinct, JSON.stringify({ checks, policy: {} }));
+  const external = JSON.parse(run('--json', '--base', 'HEAD', '--config', distinct));
+  assert.equal(external.mode, 'selected');
+  assert.deepEqual(external.selectedChecks.map(({ id }) => id), ['app']);
 });
 
 test('invalid configuration and conflicting output flags fail without a plan', (t) => {

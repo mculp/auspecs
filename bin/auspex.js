@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync, realpathSync } from 'node:fs';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -11,15 +11,29 @@ import { relativeGitPath } from '../src/repo-path.js';
 const usage = 'Usage: auspex [--dry | --json] [--root DIR] [--config FILE] [--base REF] [--at REF]';
 const implementation = [
   import.meta.url,
-  ...['git.js', 'node-graph.js', 'planner.js', 'repo-path.js']
+  ...['git.js', 'node-graph.js', 'planner.js', 'repo-path.js', 'workspace-exposure.js']
     .map((file) => new URL(`../src/${file}`, import.meta.url)),
 ];
 
 function flagChangedFiles(changeSet, root, files, code) {
-  const changedPaths = new Set(changeSet.changes.flatMap(({ path, from }) => [path, from]));
+  const changedPaths = new Set(changeSet.changes.flatMap(({ path, from }) => from ? [path, from] : [path]));
   const paths = new Set(files.map((file) => relativeGitPath(root, file)));
-  for (const path of paths) {
-    if (path && changedPaths.has(path)) changeSet.issues.push({ code, path });
+  const identities = new Set(files.map(fileIdentity));
+  if (identities.delete(null) && changedPaths.size) {
+    changeSet.issues.push({ code: 'selector-identity-uncertain', detail: code });
+  }
+  for (const path of changedPaths) {
+    if (paths.has(path) || identities.has(fileIdentity(resolve(root, path)))) changeSet.issues.push({ code, path });
+  }
+}
+
+function fileIdentity(path) {
+  try {
+    const stat = statSync(path, { bigint: true, throwIfNoEntry: false });
+    return stat?.isFile() && stat.ino !== 0n ? `${stat.dev}:${stat.ino}` : null;
+  } catch (error) {
+    if (error.code === 'ENOTDIR') return null;
+    throw error;
   }
 }
 

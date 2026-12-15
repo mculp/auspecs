@@ -30,7 +30,7 @@ node bin/auspex.js --root /path/to/repo --json
 
 By default the CLI uses the merge base with `origin/main` and includes committed, staged, unstaged, and non-ignored untracked changes. Use `--base REF` to pick another base, `--config FILE` to pick another inventory and policy file, or `--at REF` to plan for the matching clean checkout. Pinned mode falls back when a Git conversion leaves raw checkout bytes different from the indexed blob. Both output modes report selections and fallback reasons. A successful command means it produced a plan.
 
-The Node provider follows JavaScript imports and re-exports, including literal dynamic imports and CommonJS requires. It checks graph targets against Node's resolvers. Resolution mismatches that may affect repository files, detected `createRequire` usage, computed imports, and incomplete diffs produce full-suite plans. The inventory owner supplies read rules for filesystem reads, assets, and shared configuration, and full-suite rules for generated dependencies, custom loaders, and repository-specific setup. Run `npm test` to verify the planner and CLI.
+The Node provider follows JavaScript imports and re-exports, including literal dynamic imports and CommonJS requires. It checks graph targets with Node's default resolvers. Node startup flags and settings such as `NODE_OPTIONS`, unresolved loader access, and installed packages with unverified links to workspace code trigger full-suite plans. The inventory owner supplies read rules for filesystem reads, assets, and shared configuration, and full-suite rules for generated dependencies, custom loaders, and repository-specific setup. Run `npm test` to verify the planner and CLI.
 
 - [Design](docs/design.md)
 - [Validation](docs/validation.md)

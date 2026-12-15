@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { parse } from 'acorn';
-import { simple } from 'acorn-walk';
+import { ancestor } from 'acorn-walk';
 import { cruise } from 'dependency-cruiser';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { createRequire, isBuiltin } from 'node:module';
@@ -8,18 +8,35 @@ import { dirname, extname, posix, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isRepoPath } from './planner.js';
 import { relativeGitPath } from './repo-path.js';
+import { hasUnverifiedWorkspace } from './workspace-exposure.js';
 import manifest from '../package.json' with { type: 'json' };
 
 const js = new Set(['.js', '.cjs', '.mjs']);
 const external = '(^|/)node_modules/';
 const version = ['dependency-cruiser', 'acorn', 'acorn-walk']
   .map((name) => `${name}@${manifest.dependencies[name]}`).join('/');
-const customResolution = /(?:^|\s)(?:-[Cr]|--(?:conditions|require|import|loader|experimental-loader|preserve-symlinks(?:-main)?|experimental-default-type|no-addons|(?:no-)?experimental-require-module)(?:[=\s]|$))/;
+const loaderCapabilities = new Map([
+  ['module', new Set(['createRequire', 'Module', 'default', 'register', 'registerHooks'])],
+  ['process', new Set(['getBuiltinModule', 'mainModule', 'binding', 'default'])],
+]);
+const globalNames = new Set(['global', 'globalThis']);
+// These values are application/test metadata and leave Node's resolver in its
+// default mode. Do not try to interpret runtime options meant for Node itself.
+const safeNodeEnvironment = new Set(['NODE_ENV', 'NODE_TEST_CONTEXT']);
 
 function literal(node) {
   if (node?.type === 'Literal' && typeof node.value === 'string') return node.value;
   if (node?.type === 'TemplateLiteral' && node.expressions.length === 0) return node.quasis[0].value.cooked;
   return null;
+}
+
+function memberName(node) {
+  return node.computed ? literal(node.property) : node.property.name;
+}
+
+function isGlobal(node) {
+  if (node.type === 'Identifier') return globalNames.has(node.name);
+  return node.type === 'MemberExpression' && globalNames.has(memberName(node)) && isGlobal(node.object);
 }
 
 function parseJavaScript(source, extension, packageType) {
@@ -110,13 +127,18 @@ function auditSource(root, source, file, dependencies, issues, packageType, esmR
   const ast = parseJavaScript(source, extension, packageType);
   const specifiers = new Map(dependencies.map((dep) => [`${dep.moduleSystem} ${dep.module}`, dep]));
   const requireFromFile = createRequire(resolve(root, file));
-  function check(node, system, mayLoadFactory = true) {
+  function check(node, system, bindings) {
     const request = literal(node);
     if (request === null) {
       issues.push({ code: 'computed-import', path: file });
       return;
     }
-    if (mayLoadFactory && (request === 'module' || request === 'node:module')) {
+    const capabilities = loaderCapabilities.get(request.replace(/^node:/, ''));
+    if (capabilities && (!bindings || bindings.some(({ type, imported, local }) => {
+      const name = imported ?? local;
+      return type === 'ImportNamespaceSpecifier' || type === 'ImportDefaultSpecifier' ||
+        capabilities.has(name?.name ?? name?.value);
+    }))) {
       issues.push({ code: 'unverified-module-loader', path: file, detail: request });
     }
     if (isBuiltin(request)) return;
@@ -137,26 +159,37 @@ function auditSource(root, source, file, dependencies, issues, packageType, esmR
     }
     issues.push({ code: 'resolution-failure', path: file, detail: request });
   }
-  function usesLoader(specifiers) {
-    return specifiers.some(({ type, imported, local }) =>
-      type === 'ImportNamespaceSpecifier' || type === 'ImportDefaultSpecifier' ||
-      ['createRequire', 'Module', 'default'].includes((imported ?? local)?.name ?? (imported ?? local)?.value));
+  // Ordinary named property reads are visible. An escaped object or an
+  // unknown property could expose a loader under an arbitrary binding.
+  function auditObjectAccess(node, parent, name) {
+    if (parent.type === 'UnaryExpression' && parent.operator === 'typeof') return;
+    if (parent.type === 'MemberExpression' && parent.object === node) {
+      const property = memberName(parent);
+      if (property !== null && !loaderCapabilities.get(name)?.has(property)) return;
+    }
+    issues.push({ code: 'unverified-module-loader', path: file, detail: name });
   }
   const esm = ({ source: request, specifiers }) => {
-    if (request) check(request, 'es6', !specifiers || usesLoader(specifiers));
+    if (request) check(request, 'es6', specifiers);
   };
-  simple(ast, {
+  ancestor(ast, {
     ImportDeclaration: esm,
     ExportNamedDeclaration: esm,
     ExportAllDeclaration: esm,
     ImportExpression: esm,
+    Identifier(node, _state, ancestors) {
+      if (node.name === 'process' || isGlobal(node)) auditObjectAccess(node, ancestors.at(-2), node.name);
+    },
+    MemberExpression(node, _state, ancestors) {
+      const name = memberName(node);
+      if (isGlobal(node) || (name === 'process' && isGlobal(node.object))) {
+        auditObjectAccess(node, ancestors.at(-2), name);
+      }
+    },
     CallExpression({ callee, arguments: args }) {
       if (callee.type === 'Identifier' && callee.name === 'require') check(args[0], 'cjs');
-      if (callee.type !== 'MemberExpression') return;
-      const property = callee.computed ? literal(callee.property) : callee.property.name;
-      if (callee.object.name === 'module' && property === 'require') check(args[0], 'cjs');
-      if (property === 'getBuiltinModule' && ['module', 'node:module'].includes(literal(args[0]))) {
-        issues.push({ code: 'unverified-module-loader', path: file, detail: literal(args[0]) });
+      if (callee.type === 'MemberExpression' && callee.object.name === 'module' && memberName(callee) === 'require') {
+        check(args[0], 'cjs');
       }
     },
   });
@@ -173,7 +206,8 @@ export async function nodeImportGraph({ root, checks, files }) {
   const issues = [];
   const entries = [];
   try {
-    if (customResolution.test([process.env.NODE_OPTIONS, ...process.execArgv].join(' '))) {
+    if (process.execArgv.length || Object.entries(process.env).some(([name, value]) =>
+      value && name.toUpperCase().startsWith('NODE_') && !safeNodeEnvironment.has(name))) {
       return { version, edges, issues: [{ code: 'custom-node-resolution' }] };
     }
     for (const path of [...new Set(checks.map((check) => check.path))].sort()) {
@@ -196,6 +230,7 @@ export async function nodeImportGraph({ root, checks, files }) {
     const { modules } = JSON.parse(result.output);
     const graph = new Map(modules.map((module) => [module.source, module]));
     const trackedPackages = new Set([...files].map(installedPackage).filter(Boolean));
+    const opaqueEdges = [];
     const esmRequests = [];
     const packageTypes = new Map();
     const visited = new Set(entries);
@@ -224,12 +259,18 @@ export async function nodeImportGraph({ root, checks, files }) {
           continue;
         }
         const pkg = installedPackage(resolved);
-        if (pkg && !trackedPackages.has(pkg)) continue;
+        if (pkg && !trackedPackages.has(pkg)) {
+          opaqueEdges.push({ path, detail: dependency.module, resolved });
+          continue;
+        }
         edges.push([path, resolved]);
         visited.add(resolved);
       }
     }
     verifyEsm(root, esmRequests, issues, trackedPackages);
+    if (opaqueEdges.length && hasUnverifiedWorkspace(root, opaqueEdges, files)) {
+      for (const { path, detail } of opaqueEdges) issues.push({ code: 'unverified-workspace-dependency', path, detail });
+    }
   } catch {
     issues.push({ code: 'graph-failure' });
   }
