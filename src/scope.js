@@ -1,0 +1,185 @@
+import { ancestor } from 'acorn-walk';
+import { isBuiltin } from 'node:module';
+import { posix, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { nodeImportGraph } from './node-graph.js';
+import { fingerprint, isRepoPath } from './planner.js';
+import { relativeGitPath, verifiedFile } from './repo-path.js';
+
+const harmlessBuiltins = new Set(['assert', 'assert/strict', 'buffer', 'path', 'path/posix',
+  'path/win32', 'test', 'url', 'util']);
+const runtimeNames = new Set(['Bun', 'Deno', 'Function', 'WebAssembly', 'WebSocket', 'Worker',
+  'XMLHttpRequest', 'eval', 'fetch', 'process']);
+
+function scopePath(path) {
+  // These paths can be passed literally to the Node test runner on any platform.
+  return isRepoPath(path) && !path.startsWith('-') &&
+    !/[:*?{}\[\]\\\x00-\x1f\x7f]|(?:^|\/)(?:\.git|node_modules)(?:\/|$)/i.test(path);
+}
+
+function hasKeys(object, keys) {
+  return object && typeof object === 'object' && !Array.isArray(object) &&
+    Object.keys(object).length === keys.length && keys.every((key) => Object.hasOwn(object, key));
+}
+
+export function readScope(scope, inventory) {
+  if (!hasKeys(scope, ['version', 'auditedAt', 'paths']) || scope.version !== 1 ||
+      typeof scope.auditedAt !== 'string' || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(scope.auditedAt) ||
+      !Array.isArray(scope.paths) || !scope.paths.length) {
+    throw new Error('Expected scope version 1, a full audit commit ID, and a nonempty paths array.');
+  }
+  const checksByPath = new Map(inventory.map((check) => [check?.path, check]));
+  if (checksByPath.size !== inventory.length ||
+      ![...checksByPath.keys()].every((path) => scopePath(path) && /\.[cm]?js$/.test(path)) ||
+      !inventory.some((check) => check.always === true)) {
+    throw new Error('The scope needs unique test paths and an always-run check.');
+  }
+  const impacts = new Map();
+  for (const entry of scope.paths) {
+    if (!hasKeys(entry, ['path', 'checks']) || !scopePath(entry.path) || impacts.has(entry.path) ||
+        !Array.isArray(entry.checks) || !entry.checks.length ||
+        new Set(entry.checks).size !== entry.checks.length ||
+        !entry.checks.every((path) => checksByPath.has(path)) || checksByPath.get(entry.path)?.always === true ||
+        (checksByPath.has(entry.path) && !entry.checks.includes(entry.path))) {
+      throw new Error('Each scope path needs a unique path and known check paths. Only scoped checks may change.');
+    }
+    impacts.set(entry.path, [...entry.checks].sort());
+  }
+  const mappedChecks = [...new Set([...impacts.values()].flat())].sort()
+    .map((path) => checksByPath.get(path)).filter(({ always }) => !always);
+  if (!mappedChecks.length) throw new Error('The scope needs at least one scoped check.');
+  const entries = [...impacts.keys()].sort().map((path) => [path, impacts.get(path)]);
+  const version = `scope@1:${fingerprint([scope.auditedAt, entries])}`;
+  return { auditedAt: scope.auditedAt, impacts, inventory, mappedChecks, version };
+}
+
+function literal(node) {
+  if (node?.type === 'Literal' && typeof node.value === 'string') return node.value;
+  if (node?.type === 'TemplateLiteral' && !node.expressions.length) return node.quasis[0].value.cooked;
+  return null;
+}
+
+function moduleUrl(node) {
+  return node?.type === 'MemberExpression' && !node.optional && !node.computed &&
+    node.property.name === 'url' && node.object.type === 'MetaProperty' && node.object.meta.name === 'import';
+}
+
+function readTarget(node, root, file) {
+  if (node?.type !== 'NewExpression' || node.callee.type !== 'Identifier' || node.callee.name !== 'URL' ||
+      node.arguments.length !== 2 || !moduleUrl(node.arguments[1])) return null;
+  const relative = literal(node.arguments[0]);
+  if (!relative || !/^\.\.?\//.test(relative) || /[%#?\\]/.test(relative)) return null;
+  const target = relativeGitPath(root, fileURLToPath(new URL(relative, pathToFileURL(resolve(root, file)))));
+  return scopePath(target) ? target : null;
+}
+
+// Scope v1 verifies ordinary ESM and literal repository reads. Other I/O
+// and loader behavior still have their full-suite route.
+function auditRuntime(ast, file, root, files, readRules, issues) {
+  const fail = (detail) => issues.push({ code: 'scope-unverified-runtime', path: file, detail });
+  if (ast.sourceType !== 'module') {
+    fail('CommonJS');
+    return;
+  }
+  const readBindings = new Set();
+  for (const node of ast.body) {
+    if (node.type !== 'ImportDeclaration' || !['fs', 'node:fs'].includes(literal(node.source))) continue;
+    if (!node.specifiers.length) fail('fs');
+    for (const specifier of node.specifiers) {
+      if (specifier.type === 'ImportSpecifier' && specifier.imported.name === 'readFileSync') {
+        readBindings.add(specifier.local.name);
+      } else {
+        fail('fs');
+      }
+    }
+  }
+  function checkBuiltin({ source }, allowRead = false) {
+    const request = literal(source);
+    if (!request || !isBuiltin(request)) return;
+    const name = request.replace(/^node:/, '');
+    if (!harmlessBuiltins.has(name) && !(name === 'fs' && allowRead)) fail(request);
+  }
+  ancestor(ast, {
+    ImportDeclaration(node) {
+      checkBuiltin(node, true);
+      if (node.specifiers.some(({ local }) => local.name === 'URL')) fail('shadowed URL');
+    },
+    ImportExpression: (node) => checkBuiltin(node),
+    ExportNamedDeclaration(node) {
+      checkBuiltin(node);
+      if (!node.source && node.specifiers.some(({ local }) => readBindings.has(local.name))) fail('fs export');
+    },
+    ExportAllDeclaration: (node) => checkBuiltin(node),
+    VariablePattern(node) {
+      if (node.name === 'URL' || readBindings.has(node.name)) fail(`shadowed ${node.name}`);
+    },
+    MetaProperty(node, _state, ancestors) {
+      if (!moduleUrl(ancestors.at(-2))) fail('import.meta');
+    },
+    MemberExpression(node) {
+      const property = node.computed ? literal(node.property) : node.property.name;
+      if (runtimeNames.has(property) || (property === 'URL' &&
+          ['global', 'globalThis'].includes(node.object.name))) fail(property);
+    },
+    Identifier(node, _state, ancestors) {
+      if (runtimeNames.has(node.name)) fail(node.name);
+      if (!readBindings.has(node.name)) return;
+      const call = ancestors.at(-2);
+      const target = call.type === 'CallExpression' && call.callee === node && !call.optional
+        ? readTarget(call.arguments[0], root, file) : null;
+      if (!target) {
+        fail(node.name);
+      } else if (!verifiedFile(root, target, files) || !readRules.some(({ glob, readers }) =>
+        readers.includes(file) && posix.matchesGlob(target, glob))) {
+        issues.push({ code: 'scope-unverified-read', path: target, from: file });
+      }
+    },
+  });
+}
+
+export async function scopedImportGraph({ root, scope, changeSet, policy, configPath }) {
+  const { impacts, inventory, mappedChecks, version } = scope;
+  const { files, changes, auditChanges } = changeSet;
+  const issues = [];
+  const touched = new Set(changes.map(({ path }) => path));
+  for (const path of touched) {
+    if (!impacts.has(path)) issues.push({ code: 'scope-unknown-path', path });
+  }
+  for (const { path, from, special, status } of auditChanges) {
+    // The audit can precede the commit that introduces the contract itself.
+    // A policy change in the requested diff still triggers full-suite fallback.
+    if (path === configPath && !from && !special && ['A', 'M', '?'].includes(status)) continue;
+    if (special || from || !['A', 'M', '?'].includes(status) || !touched.has(path)) {
+      issues.push({ code: 'scope-audit-drift', path, from, detail: scope.auditedAt });
+    }
+  }
+  for (const { path } of inventory) {
+    if (!verifiedFile(root, path, files)) issues.push({ code: 'missing-check-file', path });
+  }
+  if (issues.length) return { version, edges: [], issues };
+
+  const readRules = policy?.readRules ?? [];
+  if (!Array.isArray(readRules) || readRules.some((rule) =>
+    !isRepoPath(rule?.glob) || !Array.isArray(rule?.readers) || !rule.readers.every(scopePath))) {
+    return { version, edges: [], issues: [{ code: 'scope-invalid-read-rules' }] };
+  }
+  const graph = await nodeImportGraph({
+    root, checks: mappedChecks, files,
+    sourceAudit: (ast, file) => auditRuntime(ast, file, root, files, readRules, issues),
+  });
+  issues.push(...graph.issues);
+  const potentialEdges = [];
+  const outsideScope = [];
+  if (touched.size && !issues.length) {
+    // The full inventory can disprove an audit by revealing an extra reader.
+    // Only the scoped graph and the declared reads can prove an impact.
+    const inventoryGraph = await nodeImportGraph({ root, checks: inventory, files });
+    potentialEdges.push(...inventoryGraph.edges);
+    const boundaries = new Set(['resolution-failure', 'opaque-external-dependency',
+      'unverified-module-loader', 'computed-import']);
+    for (const issue of inventoryGraph.issues) {
+      (boundaries.has(issue.code) ? outsideScope : issues).push(issue);
+    }
+  }
+  return { version: `${version}/${graph.version}`, edges: graph.edges, issues, potentialEdges, outsideScope };
+}

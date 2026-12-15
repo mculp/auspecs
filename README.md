@@ -4,7 +4,7 @@ Auspex is one planner that picks the tests a change can affect for local runs an
 
 Local runs and CI both pay for tests a change cannot affect. Auspex aims to reduce that cost with deterministic plans, a reason for every selection, full-suite fallback on uncertainty, shadow mode before trust, and runner-agnostic adapters.
 
-The planner core and Node import provider are available for local plans. Runner adapters and CI are future work.
+The planner core and Node import provider are available for local plans. The [Chunky adapter contract](docs/adapters/chunky.md) supports audited local scopes.
 
 ## Plan Node checks
 

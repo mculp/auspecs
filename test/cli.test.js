@@ -52,6 +52,139 @@ function fixture(t) {
   return { root, config, git, write, run, json: (...args) => JSON.parse(run('--json', ...args)) };
 }
 
+function scopedFixture(t) {
+  const repo = fixture(t);
+  const { config, git, write } = repo;
+  write('other.test.js', "const modulePath = './lazy.js'; await import(modulePath);");
+  write('smoke.test.js', 'const globalObject = globalThis; if (!globalObject.Object) throw new Error("Missing Object.");');
+  write('assets/value.json', '1');
+  write('reader with space.test.js', `
+    import test from 'node:test';
+    import assert from 'node:assert/strict';
+    import { readFileSync as read } from 'node:fs';
+    test('value', () => assert.equal(JSON.parse(read(new URL('./assets/value.json', import.meta.url))), 2));
+  `);
+  git('add', '.');
+  git('commit', '-qm', 'audit inputs');
+  git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+  const selection = JSON.parse(readFileSync(config, 'utf8'));
+  const reader = 'reader with space.test.js';
+  selection.checks.push({ id: 'reader', path: reader });
+  selection.policy.readRules = [{ glob: 'assets/value.json', readers: [reader] }];
+  selection.scope = {
+    version: 1,
+    auditedAt: git('rev-parse', 'HEAD'),
+    paths: [
+      { path: 'lib.js', checks: ['app.test.js'] },
+      { path: 'assets/value.json', checks: [reader] },
+    ],
+  };
+  const save = () => writeFileSync(config, JSON.stringify(selection));
+  save();
+  return { ...repo, selection, save, reader };
+}
+
+test('audited scope selects verified imports and reads alongside the smoke check', (t) => {
+  const { root, git, write, json, selection, save, reader } = scopedFixture(t);
+  write('lib.js', 'export const x = 2;');
+  write('assets/value.json', '2');
+  git('commit', '-qam', 'change the audited files');
+  const plan = json('--at', 'HEAD');
+  assert.equal(plan.mode, 'selected', JSON.stringify(plan.fallback));
+  assert.equal(plan.totalChecks, 5);
+  assert.ok(plan.scope.outsideScope.some(({ code, path }) => code === 'computed-import' && path === 'other.test.js'));
+  assert.ok(plan.scope.outsideScope.some(({ code, path }) =>
+    code === 'unverified-module-loader' && path === 'smoke.test.js'));
+  assert.deepEqual(plan.selectedChecks.map(({ path, reasons }) => [path, reasons[0].code]), [
+    ['app.test.js', 'import'], [reader, 'read-rule'], ['smoke.test.js', 'always-run'],
+  ]);
+  const { NODE_TEST_CONTEXT, ...env } = process.env;
+  const result = spawnSync(process.execPath, ['--test', '--', ...plan.selectedChecks.map(({ path }) => `./${path}`)], {
+    cwd: root, encoding: 'utf8', env,
+  });
+  assert.equal(result.status, 0, result.stdout);
+  assert.match(result.stdout, /# pass 3\b/);
+  assert.doesNotMatch(result.stdout, /other\.test\.js/);
+  delete selection.scope;
+  save();
+  assert.ok(json('--at', 'HEAD').fallback.some(({ code, path }) => code === 'computed-import' && path === 'other.test.js'));
+});
+
+for (const [label, change, reason] of [
+  ['unknown input', ({ write }) => write('settings.txt', 'unknown'), 'scope-unknown-path'],
+  ['invalid scope version', ({ selection, save }) => { selection.scope.version++; save(); }, 'scope-invalid'],
+  ['missing audit commit', ({ selection, save }) => { selection.scope.auditedAt = '0'.repeat(40); save(); }, 'scope-audit-unavailable'],
+  ['nonancestor audit commit', ({ git, selection, save }) => {
+    selection.scope.auditedAt = git('commit-tree', 'HEAD^{tree}', '-m', 'unrelated root');
+    save();
+  }, 'scope-audit-unavailable'],
+  ['omitted mapped check', ({ selection, save }) => {
+    selection.checks = selection.checks.filter(({ id }) => id !== 'reader');
+    save();
+  }, 'scope-invalid'],
+  ['stale inventory entry', ({ selection, save }) => {
+    selection.checks.push({ id: 'missing', path: 'missing.test.js' });
+    save();
+  }, 'missing-check-file'],
+  ['ambiguous runner path', ({ selection, save }) => {
+    selection.checks.push({ id: 'dash', path: '-dash.test.js' });
+    save();
+  }, 'scope-invalid'],
+  ['historic drift', ({ git, write }) => {
+    write('other.test.js', 'export {};');
+    git('add', 'other.test.js');
+    git('commit', '-qm', 'edit outside the audit');
+    git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+  }, 'scope-audit-drift'],
+  ['unknown read contract', ({ selection, save }) => { selection.policy.readRules = []; save(); }, 'scope-unverified-read'],
+  ['unproved impact', ({ selection, save, reader }) => {
+    selection.scope.paths[0].checks.push(reader);
+    save();
+  }, 'scope-unverified-impact'],
+  ['graph parse failure', ({ write }) => write('lib.js', 'export const x = ;'), 'parse-failure'],
+  ['computed loader', ({ write }) => write('lib.js', "const path = './lazy.js'; await import(path);"), 'computed-import'],
+  ['unknown runtime', ({ write }) => write('lib.js', "export const x = fetch('data:,1');"), 'scope-unverified-runtime'],
+]) {
+  test(`audited scope falls back for ${label}`, (t) => {
+    const repo = scopedFixture(t);
+    repo.write('lib.js', 'export const x = 2;');
+    change(repo);
+    const plan = repo.json();
+    assert.equal(plan.mode, 'full');
+    assert.equal(plan.selectedChecks.length, plan.totalChecks);
+    assert.ok(plan.fallback.some(({ code }) => code === reason), JSON.stringify(plan.fallback));
+  });
+}
+
+test('audited scope falls back when an omitted check has a discoverable import', (t) => {
+  const { git, write, json, selection, save } = scopedFixture(t);
+  write('other.test.js', "import './lib.js'; const name = './lazy.js'; await import(name);");
+  git('commit', '-qam', 'audit an additional importer');
+  selection.scope.auditedAt = git('rev-parse', 'HEAD');
+  save();
+  write('lib.js', 'export const x = 2;');
+  const plan = json('--base', 'HEAD');
+  assert.equal(plan.mode, 'full');
+  assert.deepEqual(plan.fallback, [{
+    code: 'scope-undeclared-impact', path: 'lib.js', from: 'other.test.js', via: ['other.test.js', 'lib.js'],
+  }]);
+});
+
+test('an in-repo scope config can land after the audit but forces full runs when edited', (t) => {
+  const { root, git, write, json, selection } = scopedFixture(t);
+  write('scope-config.json', JSON.stringify(selection));
+  git('add', 'scope-config.json');
+  git('commit', '-qm', 'introduce the contract');
+  git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+  write('lib.js', 'export const x = 2;');
+  const path = join(root, 'scope-config.json');
+  assert.equal(json('--config', path).mode, 'selected');
+  assert.deepEqual(json('--config', path, '--base', selection.scope.auditedAt).fallback,
+    [{ code: 'selector-policy', path: 'scope-config.json' }]);
+  write('scope-config.json', JSON.stringify(selection, null, 2));
+  assert.deepEqual(json('--config', path).fallback, [{ code: 'selector-policy', path: 'scope-config.json' }]);
+});
+
 test('real CLI combines committed, staged, unstaged, and NUL-safe untracked changes', (t) => {
   const { root, git, write, run, json } = fixture(t);
   write('lib.js', 'export const x = 2;\n');

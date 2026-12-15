@@ -95,7 +95,7 @@ function verifySnapshotBytes(root, tracked, issues) {
   }
 }
 
-export function readChangeSet(root, { base = 'origin/main', at } = {}) {
+export function readChangeSet(root, { base = 'origin/main', at, auditedAt } = {}) {
   const refs = {
     mode: at === undefined ? 'worktree' : 'commit',
     baseRef: base,
@@ -108,6 +108,7 @@ export function readChangeSet(root, { base = 'origin/main', at } = {}) {
   const changes = [];
   const files = new Set();
   let digest = null;
+  const auditChanges = [];
   try {
     const checkedOut = commit(root, 'HEAD');
     refs.head = at === undefined ? checkedOut : commit(root, at);
@@ -145,11 +146,25 @@ export function readChangeSet(root, { base = 'origin/main', at } = {}) {
     if (at !== undefined && !issues.length) verifySnapshotBytes(root, tracked, issues);
     const workspaceBytes = new Set(untracked);
     changes.push(...parseDiff(committed));
+    const workspaceChanges = [];
     if (at === undefined) {
       const unstagedChanges = parseDiff(unstaged);
-      changes.push(...parseDiff(staged), ...unstagedChanges);
+      workspaceChanges.push(...parseDiff(staged), ...unstagedChanges);
       for (const { path } of unstagedChanges) workspaceBytes.add(path);
-      for (const path of untracked) changes.push({ status: '?', path });
+      for (const path of untracked) workspaceChanges.push({ status: '?', path });
+    }
+    changes.push(...workspaceChanges);
+
+    let auditDiff;
+    if (auditedAt !== undefined) {
+      try {
+        if (commit(root, auditedAt) !== auditedAt) throw new Error('Expected a full audit commit ID.');
+        git(root, 'merge-base', '--is-ancestor', auditedAt, refs.head);
+        auditDiff = diff(root, auditedAt, refs.head);
+        auditChanges.push(...parseDiff(auditDiff), ...workspaceChanges);
+      } catch {
+        issues.push({ code: 'scope-audit-unavailable', detail: auditedAt });
+      }
     }
 
     const fileDigests = [];
@@ -174,10 +189,10 @@ export function readChangeSet(root, { base = 'origin/main', at } = {}) {
     }
     digest = fingerprint([
       committed.toString('base64'), staged.toString('base64'), unstaged.toString('base64'),
-      untracked, fileDigests,
+      untracked, fileDigests, ...(auditDiff ? [auditDiff.toString('base64')] : []),
     ]);
   } catch {
     issues.push({ code: 'incomplete-diff' });
   }
-  return { refs, changes, issues, digest, files };
+  return { refs, changes, issues, digest, files, ...(auditedAt !== undefined && { auditChanges }) };
 }

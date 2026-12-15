@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync, statSync } from 'node:fs';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -7,11 +7,12 @@ import { readChangeSet, repositoryRoot } from '../src/git.js';
 import { nodeImportGraph } from '../src/node-graph.js';
 import { createPlan } from '../src/planner.js';
 import { relativeGitPath } from '../src/repo-path.js';
+import { readScope, scopedImportGraph } from '../src/scope.js';
 
 const usage = 'Usage: auspex [--dry | --json] [--root DIR] [--config FILE] [--base REF] [--at REF]';
 const implementation = [
   import.meta.url,
-  ...['git.js', 'node-graph.js', 'planner.js', 'repo-path.js']
+  ...['git.js', 'node-graph.js', 'planner.js', 'repo-path.js', 'scope.js']
     .map((file) => new URL(`../src/${file}`, import.meta.url)),
 ];
 
@@ -56,6 +57,10 @@ function dry(plan) {
     `Plan: ${plan.selectedChecks.length}/${plan.totalChecks} checks${plan.mode === 'full' ? ' (full suite)' : ''}`,
     `Range: ${plan.refs.mergeBase ?? '?'}..${plan.refs.head ?? '?'} (${plan.refs.mode})`,
   ];
+  if (plan.scope) {
+    lines.push(`Audited scope: ${plan.scope.auditedAt}`);
+    for (const reason of plan.scope.outsideScope) lines.push(`Outside scope: ${describe(reason)}`);
+  }
   for (const reason of plan.fallback) lines.push(`Fallback: ${describe(reason)}`);
   for (const { id, path, reasons } of plan.selectedChecks) {
     lines.push(`- ${JSON.stringify(id)} (${JSON.stringify(path)}) — ${reasons.map(describe).join(', ')}`);
@@ -83,29 +88,43 @@ async function main() {
 
   const root = repositoryRoot(values.root ?? process.cwd());
   const configPath = resolve(root, values.config ?? 'auspex.json');
+  const configTarget = realpathSync(configPath);
   const configBytes = readFileSync(configPath, 'utf8');
   const config = JSON.parse(configBytes);
   if (!config || !Array.isArray(config.checks) || !config.checks.length ||
-      Object.keys(config).some((key) => !['checks', 'policy'].includes(key))) {
-    throw new Error('The config needs a nonempty checks array and may include a policy.');
+      Object.keys(config).some((key) => !['checks', 'policy', 'scope'].includes(key))) {
+    throw new Error('The config needs a nonempty checks array and may include policy and scope.');
   }
   const { checks, policy } = config;
-  const changeSet = readChangeSet(root, values);
+  let scope;
+  let scopeIssue;
+  if (Object.hasOwn(config, 'scope')) {
+    try {
+      scope = readScope(config.scope, checks);
+    } catch (error) {
+      scopeIssue = { code: 'scope-invalid', detail: error.message };
+    }
+  }
+  const gitOptions = { ...values, auditedAt: scope?.auditedAt };
+  const changeSet = readChangeSet(root, gitOptions);
+  if (scopeIssue) changeSet.issues.push(scopeIssue);
+  flagChangedFiles(changeSet, root, [configPath, configTarget], 'selector-policy');
+  flagChangedFiles(changeSet, root, implementation.map(fileURLToPath), 'selector-implementation');
   const providers = [];
   if (!changeSet.issues.length) {
-    providers.push(await nodeImportGraph({ root, checks, files: changeSet.files }));
-    const recheck = readChangeSet(root, values);
+    providers.push(scope
+      ? await scopedImportGraph({ root, scope, changeSet, policy, configPath: relativeGitPath(root, configTarget) })
+      : await nodeImportGraph({ root, checks, files: changeSet.files }));
+    const recheck = readChangeSet(root, gitOptions);
     if (recheck.issues.length || recheck.digest !== changeSet.digest ||
         JSON.stringify(recheck.refs) !== JSON.stringify(changeSet.refs)) {
       changeSet.issues.push({ code: 'worktree-changed-during-planning' });
     }
   }
-  flagChangedFiles(changeSet, root, [configPath], 'selector-policy');
-  flagChangedFiles(changeSet, root, implementation.map(fileURLToPath), 'selector-implementation');
   if (readFileSync(configPath, 'utf8') !== configBytes) {
     throw new Error('The check inventory or policy changed during planning. Retry.');
   }
-  const plan = createPlan({ changeSet, checks, policy, providers });
+  const plan = createPlan({ changeSet, checks, policy, providers, scope });
   console.log(values.json ? JSON.stringify(plan, null, 2) : dry(plan));
 }
 

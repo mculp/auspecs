@@ -2,11 +2,12 @@ import { execFileSync } from 'node:child_process';
 import { parse } from 'acorn';
 import { ancestor } from 'acorn-walk';
 import { cruise } from 'dependency-cruiser';
-import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import { createRequire, isBuiltin } from 'node:module';
 import { dirname, extname, posix, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isRepoPath } from './planner.js';
+import { verifiedFile } from './repo-path.js';
 import manifest from '../package.json' with { type: 'json' };
 
 const js = new Set(['.js', '.cjs', '.mjs']);
@@ -144,13 +145,14 @@ function bindsConstructorInstance(node, ancestors) {
 
 // The cruiser can recover from invalid syntax and can silently omit computed
 // loads. Check whether each dependency we find with the strict AST was extracted.
-function auditSource(root, source, file, dependencies, issues, packageType, esmRequests, files) {
+function auditSource(root, source, file, dependencies, issues, packageType, esmRequests, files, sourceAudit) {
   const extension = extname(file);
   if (extension === '.json') {
     JSON.parse(source);
     return;
   }
   const ast = parseJavaScript(source, extension, packageType);
+  sourceAudit?.(ast, file);
   const commonJS = ast.sourceType === 'script';
   const specifiers = new Map(dependencies.map((dep) => [`${dep.moduleSystem} ${dep.module}`, dep]));
   const requireFromFile = createRequire(resolve(root, file));
@@ -255,13 +257,7 @@ function auditSource(root, source, file, dependencies, issues, packageType, esmR
   });
 }
 
-function verifiedFile(root, path, files) {
-  const absolute = resolve(root, path);
-  return files.has(path) && lstatSync(absolute, { throwIfNoEntry: false })?.isFile() &&
-    realpathSync(absolute) === absolute;
-}
-
-export async function nodeImportGraph({ root, checks, files }) {
+export async function nodeImportGraph({ root, checks, files, sourceAudit }) {
   const edges = [];
   const issues = [];
   const entries = [];
@@ -306,7 +302,7 @@ export async function nodeImportGraph({ root, checks, files }) {
       try {
         const type = extname(path) === '.js' ? packageTypeAt(root, posix.dirname(path), files, packageTypes) : undefined;
         auditSource(root, readFileSync(resolve(root, path), 'utf8'), path, module.dependencies,
-          issues, type, esmRequests, files);
+          issues, type, esmRequests, files, sourceAudit);
       } catch {
         issues.push({ code: 'parse-failure', path });
       }
