@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -11,29 +11,34 @@ import { relativeGitPath } from '../src/repo-path.js';
 const usage = 'Usage: auspex [--dry | --json] [--root DIR] [--config FILE] [--base REF] [--at REF]';
 const implementation = [
   import.meta.url,
-  ...['git.js', 'node-graph.js', 'planner.js', 'repo-path.js', 'workspace-exposure.js']
+  ...['git.js', 'node-graph.js', 'planner.js', 'repo-path.js']
     .map((file) => new URL(`../src/${file}`, import.meta.url)),
 ];
 
 function flagChangedFiles(changeSet, root, files, code) {
   const changedPaths = new Set(changeSet.changes.flatMap(({ path, from }) => from ? [path, from] : [path]));
   const paths = new Set(files.map((file) => relativeGitPath(root, file)));
-  const identities = new Set(files.map(fileIdentity));
+  const identities = new Set(files.map((file) => fileIdentity(file).key));
   if (identities.delete(null) && changedPaths.size) {
     changeSet.issues.push({ code: 'selector-identity-uncertain', detail: code });
   }
   for (const path of changedPaths) {
-    if (paths.has(path) || identities.has(fileIdentity(resolve(root, path)))) changeSet.issues.push({ code, path });
+    if (paths.has(path)) {
+      changeSet.issues.push({ code, path });
+      continue;
+    }
+    const { key, error } = fileIdentity(resolve(root, path));
+    if (error) changeSet.issues.push({ code: 'selector-identity-uncertain', path, detail: error });
+    if (identities.has(key)) changeSet.issues.push({ code, path });
   }
 }
 
 function fileIdentity(path) {
   try {
     const stat = statSync(path, { bigint: true, throwIfNoEntry: false });
-    return stat?.isFile() && stat.ino !== 0n ? `${stat.dev}:${stat.ino}` : null;
+    return { key: stat?.isFile() && stat.ino !== 0n ? `${stat.dev}:${stat.ino}` : null };
   } catch (error) {
-    if (error.code === 'ENOTDIR') return null;
-    throw error;
+    return { key: null, error: error.code === 'ENOTDIR' ? undefined : (error.code ?? 'stat-failure') };
   }
 }
 
@@ -95,7 +100,7 @@ async function main() {
       changeSet.issues.push({ code: 'worktree-changed-during-planning' });
     }
   }
-  flagChangedFiles(changeSet, root, [configPath, realpathSync(configPath)], 'selector-policy');
+  flagChangedFiles(changeSet, root, [configPath], 'selector-policy');
   flagChangedFiles(changeSet, root, implementation.map(fileURLToPath), 'selector-implementation');
   if (readFileSync(configPath, 'utf8') !== configBytes) {
     throw new Error('The check inventory or policy changed during planning. Retry.');

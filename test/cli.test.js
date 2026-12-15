@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readChangeSet } from '../src/git.js';
 
 const cli = fileURLToPath(new URL('../bin/auspex.js', import.meta.url));
@@ -241,14 +241,13 @@ test('preserves pruning for a Node-verified workspace edge', (t) => {
   assert.deepEqual(result.selectedChecks.map(({ path }) => path), ['consumer.test.cjs']);
 });
 
-test('preserves pruning when an installed external package has separate entry points', (t) => {
+test('falls back for a self-contained installed package with a matching entry point', (t) => {
   const { config, git, write, json } = fixture(t);
   write('.gitignore', '/node_modules/\n');
   write('package.json', '{"type":"module","workspaces":["packages/*"]}');
   write('packages/unlinked/package.json', '{"name":"unlinked","main":"./index.js"}');
   write('packages/unlinked/index.js', 'export default 1;');
-  write('node_modules/ext-dep/package.json', '{"name":"ext-dep","main":"./legacy.cjs","exports":"./actual.mjs"}');
-  write('node_modules/ext-dep/legacy.cjs', 'module.exports = 7;');
+  write('node_modules/ext-dep/package.json', '{"name":"ext-dep","main":"./actual.mjs","exports":"./actual.mjs"}');
   write('node_modules/ext-dep/actual.mjs', 'export default 1;');
   write('app.test.js', "import 'ext-dep'; import './lib.js';");
   inventory(config, 'app.test.js', 'other.test.js');
@@ -256,15 +255,18 @@ test('preserves pruning when an installed external package has separate entry po
   git('commit', '-qm', 'external package fixture');
   write('lib.js', 'export const x = 2;');
   const result = json('--base', 'HEAD');
-  assert.equal(result.mode, 'selected', JSON.stringify(result.fallback));
-  assert.deepEqual(result.selectedChecks.map(({ path }) => path), ['app.test.js']);
+  assert.equal(result.mode, 'full');
+  assert.deepEqual(result.selectedChecks.map(({ path }) => path), ['app.test.js', 'other.test.js']);
+  assert.deepEqual(result.fallback,
+    [{ code: 'opaque-external-dependency', path: 'app.test.js', detail: 'ext-dep' }]);
 });
 
-for (const [label, transitive] of [['root workspace peer', false], ['nested undeclared link', true]]) {
+for (const label of ['root workspace peer', 'nested undeclared link', 'relative tracked file', 'hard-linked file']) {
   test(`falls back when an opaque installed package can load a ${label}`, (t) => {
     const { root, config, git, write, json } = fixture(t);
     const installed = 'node_modules/external-plugin';
     const workspace = 'packages/workspace-dep';
+    const transitive = label === 'nested undeclared link';
     const peerLink = transitive ? `${installed}/node_modules/bridge/node_modules/workspace-dep` : 'node_modules/workspace-dep';
     write('.gitignore', '/node_modules/\n');
     if (!transitive) write('package.json', '{"private":true,"workspaces":["packages/*"]}');
@@ -274,13 +276,19 @@ for (const [label, transitive] of [['root workspace peer', false], ['nested unde
       name: 'external-plugin', main: './entry.cjs', exports: './entry.cjs',
       ...(transitive ? {} : { peerDependencies: { 'workspace-dep': '*' } }),
     }));
-    write(`${installed}/entry.cjs`, transitive
-      ? "module.exports = require('bridge');" : "module.exports = require('workspace-dep');");
+    const request = transitive ? 'bridge' :
+      label === 'relative tracked file' ? `../../${workspace}/value.cjs` : 'workspace-dep';
+    write(`${installed}/entry.cjs`, `module.exports = require(${JSON.stringify(request)});`);
     if (transitive) {
       write(`${installed}/node_modules/bridge/index.js`, "module.exports = require('workspace-dep');");
     }
-    mkdirSync(dirname(join(root, peerLink)), { recursive: true });
-    symlinkSync(join(root, workspace), join(root, peerLink), 'junction');
+    if (label === 'hard-linked file') {
+      write(`${peerLink}/package.json`, '{"name":"workspace-dep","main":"./value.cjs"}');
+      linkSync(join(root, workspace, 'value.cjs'), join(root, peerLink, 'value.cjs'));
+    } else if (label !== 'relative tracked file') {
+      mkdirSync(dirname(join(root, peerLink)), { recursive: true });
+      symlinkSync(join(root, workspace), join(root, peerLink), 'junction');
+    }
     write('direct.test.cjs', `require('./${workspace}/value.cjs');`);
     write('consumer.test.cjs', "require('node:assert/strict').equal(require('external-plugin'), 1);");
     inventory(config, 'consumer.test.cjs', 'direct.test.cjs', 'other.test.js');
@@ -293,11 +301,19 @@ for (const [label, transitive] of [['root workspace peer', false], ['nested unde
     assert.equal(result.mode, 'full');
     assert.deepEqual(result.selectedChecks.map(({ path }) => path), ['consumer.test.cjs', 'direct.test.cjs', 'other.test.js']);
     assert.deepEqual(result.fallback,
-      [{ code: 'unverified-workspace-dependency', path: 'consumer.test.cjs', detail: 'external-plugin' }]);
+      [{ code: 'opaque-external-dependency', path: 'consumer.test.cjs', detail: 'external-plugin' }]);
   });
 }
 
 for (const [label, createLoader, actual, extension] of [
+  ['an escaped require binding', "const load = require;", 'value.cjs', 'cjs'],
+  ['an extracted module.require method', "const load = module.require.bind(module);", 'value.cjs', 'cjs'],
+  ['a computed CommonJS method', "const key = 'require'; const load = module[key].bind(module);", 'value.cjs', 'cjs'],
+  ['a destructured CommonJS module method', "const { require: method } = module; const load = method.bind(module);", 'value.cjs', 'cjs'],
+  ['the CommonJS wrapper arguments', "const load = arguments[1];", 'value.cjs', 'cjs'],
+  ['a shadowed require binding', "function factory(require) { return require; } const load = factory(module.require.bind(module));", 'value.cjs', 'cjs'],
+  ['sloppy this.process access', "function factory() { return this.process.getBuiltinModule('node:module').createRequire(__filename); } const load = factory();", 'value.cjs', 'cjs'],
+  ['receiver-independent loader property access', "const container = { receiver: process }; const get = container.receiver.getBuiltinModule; const load = get('node:module').createRequire(__filename);", 'value.cjs', 'cjs'],
   ['an aliased named factory', "import { createRequire as factory } from 'node:module'; const load = factory(import.meta.url);", 'value.cjs', 'mjs'],
   ['a namespace factory with an altered base', "import * as Module from 'node:module'; const load = Module.createRequire(new URL('./sub/check.cjs', import.meta.url));", 'sub/value.cjs', 'mjs'],
   ['a destructured CommonJS factory', "const { createRequire: factory } = require('module'); const load = factory(__filename);", 'value.cjs', 'cjs'],
@@ -326,6 +342,100 @@ for (const [label, createLoader, actual, extension] of [
     assert.ok(result.fallback.some(({ code, path }) => code === 'unverified-module-loader' && path === consumer));
   });
 }
+
+test('direct literal require and module.require with ordinary built-ins still prune', (t) => {
+  const { config, git, write, json } = fixture(t);
+  write('direct.test.cjs', "require('node:fs'); require('./legacy.cjs');");
+  write('module.test.cjs', "module.require('node:path'); module.require('./legacy.cjs');");
+  inventory(config, 'direct.test.cjs', 'module.test.cjs', 'other.test.js');
+  git('add', '.');
+  git('commit', '-qm', 'direct CommonJS fixtures');
+  write('legacy.cjs', 'module.exports = 2;');
+  const result = json('--base', 'HEAD');
+  assert.equal(result.mode, 'selected', JSON.stringify(result.fallback));
+  assert.deepEqual(result.selectedChecks.map(({ path }) => path), ['direct.test.cjs', 'module.test.cjs']);
+});
+
+function instrumentedPlan(root, config, setup) {
+  const driver = join(dirname(root), 'instrumented-plan.mjs');
+  writeFileSync(driver, `
+    import { syncBuiltinESMExports } from 'node:module';
+    ${setup}
+    syncBuiltinESMExports();
+    await import(${JSON.stringify(pathToFileURL(cli).href)});
+  `);
+  return JSON.parse(execFileSync(process.execPath,
+    [driver, '--root', root, '--config', config, '--json', '--base', 'HEAD'],
+    { encoding: 'utf8', timeout: 5000, killSignal: 'SIGKILL' }));
+}
+
+test('a stuck ESM resolver child is killed and triggers graph fallback', (t) => {
+  const { root, config, write } = fixture(t);
+  write('lib.js', 'export const x = 2;');
+  const evidence = join(dirname(root), 'resolver-timeout.json');
+  const result = instrumentedPlan(root, config, `
+    import childProcess from 'node:child_process';
+    import { writeFileSync } from 'node:fs';
+    const exec = childProcess.execFileSync;
+    childProcess.execFileSync = (file, args, options) => {
+      if (!args.includes('--experimental-import-meta-resolve')) return exec(file, args, options);
+      try {
+        return exec(file, ['--eval', 'setInterval(() => {}, 1000)'], {
+          ...options, input: Buffer.alloc(512 * 1024), timeout: 100,
+        });
+      } catch (error) {
+        writeFileSync(${JSON.stringify(evidence)}, JSON.stringify({
+          timeout: options.timeout, killSignal: options.killSignal, childError: error.code,
+        }));
+        throw error;
+      }
+    };
+  `);
+  assert.deepEqual(JSON.parse(readFileSync(evidence, 'utf8')),
+    { timeout: 10000, killSignal: 'SIGKILL', childError: 'ETIMEDOUT' });
+  assert.equal(result.mode, 'full');
+  assert.deepEqual(result.fallback, [{ code: 'graph-failure' }]);
+  assert.equal(result.selectedChecks.length, 4);
+});
+
+test('a changed symlink loop still emits a full plan with its original reason', (t) => {
+  const { root, git, json } = fixture(t);
+  const path = 'asset-link';
+  symlinkSync('lib.js', join(root, path));
+  git('add', path);
+  git('commit', '-qm', 'asset symlink');
+  rmSync(join(root, path));
+  symlinkSync(path, join(root, path));
+  const result = json('--base', 'HEAD');
+  assert.equal(result.mode, 'full');
+  assert.equal(result.selectedChecks.length, 4);
+  assert.deepEqual(result.fallback, [
+    { code: 'selector-identity-uncertain', path, detail: 'ELOOP' },
+    { code: 'special-file', path },
+  ]);
+});
+
+test('a denied identity lookup preserves the reasons already found by Git', (t) => {
+  const { root, config, git } = fixture(t);
+  const path = 'asset-link';
+  symlinkSync('lib.js', join(root, path));
+  git('add', path);
+  const result = instrumentedPlan(root, config, `
+    import fs from 'node:fs';
+    const stat = fs.statSync;
+    fs.statSync = (path, options) => {
+      if (path === ${JSON.stringify(join(realpathSync(root), path))} && options?.bigint) {
+        throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+      }
+      return stat(path, options);
+    };
+  `);
+  assert.equal(result.mode, 'full');
+  assert.deepEqual(result.fallback, [
+    { code: 'selector-identity-uncertain', path, detail: 'EACCES' },
+    { code: 'special-file', path },
+  ]);
+});
 
 test('retains both sides of renames and deletions in Git plans', (t) => {
   const { root, git, json } = fixture(t);

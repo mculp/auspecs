@@ -7,12 +7,11 @@ import { createRequire, isBuiltin } from 'node:module';
 import { dirname, extname, posix, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isRepoPath } from './planner.js';
-import { relativeGitPath } from './repo-path.js';
-import { hasUnverifiedWorkspace } from './workspace-exposure.js';
 import manifest from '../package.json' with { type: 'json' };
 
 const js = new Set(['.js', '.cjs', '.mjs']);
 const external = '(^|/)node_modules/';
+const installed = new RegExp(external);
 const version = ['dependency-cruiser', 'acorn', 'acorn-walk']
   .map((name) => `${name}@${manifest.dependencies[name]}`).join('/');
 const loaderCapabilities = new Map([
@@ -20,6 +19,9 @@ const loaderCapabilities = new Map([
   ['process', new Set(['getBuiltinModule', 'mainModule', 'binding', 'default'])],
 ]);
 const globalNames = new Set(['global', 'globalThis']);
+const commonJSBindings = new Set(['require', 'module']);
+const loaderProperties = new Set(['require', 'createRequire', 'getBuiltinModule', '_load']);
+const ordinaryModuleProperties = new Set(['exports', 'id', 'filename', 'loaded']);
 // These values are application/test metadata and leave Node's resolver in its
 // default mode. Do not try to interpret runtime options meant for Node itself.
 const safeNodeEnvironment = new Set(['NODE_ENV', 'NODE_TEST_CONTEXT']);
@@ -34,21 +36,22 @@ function memberName(node) {
   return node.computed ? literal(node.property) : node.property.name;
 }
 
-function isGlobal(node) {
+function isGlobal(node, commonJS) {
+  if (node.type === 'ThisExpression') return commonJS;
   if (node.type === 'Identifier') return globalNames.has(node.name);
-  return node.type === 'MemberExpression' && globalNames.has(memberName(node)) && isGlobal(node.object);
+  return node.type === 'MemberExpression' && globalNames.has(memberName(node)) && isGlobal(node.object, commonJS);
 }
 
 function parseJavaScript(source, extension, packageType) {
   const options = { ecmaVersion: 'latest' };
-  if (extension === '.cjs' || (extension === '.js' && packageType === 'commonjs')) {
-    return parse(source, { ...options, sourceType: 'commonjs' });
+  if (extension === '.mjs' || (extension === '.js' && packageType === 'module')) {
+    return parse(source, { ...options, sourceType: 'module' });
   }
   try {
-    return parse(source, { ...options, sourceType: 'module' });
-  } catch (error) {
-    if (extension === '.mjs' || packageType === 'module') throw error;
     return parse(source, { ...options, sourceType: 'commonjs' });
+  } catch (error) {
+    if (extension === '.cjs' || packageType === 'commonjs') throw error;
+    return parse(source, { ...options, sourceType: 'module' });
   }
 }
 
@@ -67,30 +70,13 @@ function packageTypeAt(root, directory, files, cache) {
   return type;
 }
 
-function installedPackage(path) {
-  if (!path) return null;
-  const parts = path.split('/');
-  const index = parts.lastIndexOf('node_modules');
-  if (index < 0) return null;
-  const end = index + (parts[index + 1]?.startsWith('@') ? 3 : 2);
-  return parts.length > end ? parts.slice(0, end).join('/') : null;
-}
-
-function matchesResolution(root, resolved, nativePath, trackedPackages) {
-  const graphPath = resolve(root, resolved);
-  if (nativePath === graphPath) return true;
-  if (!nativePath) return false;
-  const pkg = installedPackage(resolved);
-  // Both entry points may differ in an installed external package whose
-  // contents are outside the inventory of Git files.
-  return pkg && !trackedPackages.has(pkg) &&
-    pkg === installedPackage(relativeGitPath(root, nativePath)) &&
-    lstatSync(nativePath, { throwIfNoEntry: false })?.isFile();
+function isLocalDependency(path, files) {
+  return isRepoPath(path) && files.has(path) && !installed.test(path);
 }
 
 // Use Node's contextual resolver without importing consumer modules. The
 // parent URL parameter needs a flag, so batch ESM requests in one process.
-function verifyEsm(root, requests, issues, trackedPackages) {
+function verifyEsm(root, requests, issues) {
   if (!requests.length) return;
   const script = `
     import { readFileSync } from 'node:fs';
@@ -107,26 +93,39 @@ function verifyEsm(root, requests, issues, trackedPackages) {
     encoding: 'utf8',
     env: { ...process.env, NODE_OPTIONS: '' },
     maxBuffer: 64 * 1024 * 1024,
+    timeout: 10_000,
+    killSignal: 'SIGKILL',
   });
   const results = JSON.parse(output);
   for (const [index, { path, detail, resolved }] of requests.entries()) {
-    if (!matchesResolution(root, resolved, results[index], trackedPackages)) {
+    if (results[index] !== resolve(root, resolved)) {
       issues.push({ code: 'resolution-failure', path, detail });
     }
   }
 }
 
+function directlyCalled(node, parent) {
+  return parent?.type === 'CallExpression' && parent.callee === node && !parent.optional;
+}
+
+function isModuleRequire(node) {
+  return node.type === 'MemberExpression' && !node.computed && !node.optional &&
+    node.object.type === 'Identifier' && node.object.name === 'module' && node.property.name === 'require';
+}
+
 // The cruiser can recover from invalid syntax and can silently omit computed
 // loads. Check whether each dependency we find with the strict AST was extracted.
-function auditSource(root, source, file, dependencies, issues, packageType, esmRequests, trackedPackages) {
+function auditSource(root, source, file, dependencies, issues, packageType, esmRequests, files) {
   const extension = extname(file);
   if (extension === '.json') {
     JSON.parse(source);
     return;
   }
   const ast = parseJavaScript(source, extension, packageType);
+  const commonJS = ast.sourceType === 'script';
   const specifiers = new Map(dependencies.map((dep) => [`${dep.moduleSystem} ${dep.module}`, dep]));
   const requireFromFile = createRequire(resolve(root, file));
+  const unverifiedLoader = (detail) => issues.push({ code: 'unverified-module-loader', path: file, detail });
   function check(node, system, bindings) {
     const request = literal(node);
     if (request === null) {
@@ -139,7 +138,7 @@ function auditSource(root, source, file, dependencies, issues, packageType, esmR
       return type === 'ImportNamespaceSpecifier' || type === 'ImportDefaultSpecifier' ||
         capabilities.has(name?.name ?? name?.value);
     }))) {
-      issues.push({ code: 'unverified-module-loader', path: file, detail: request });
+      unverifiedLoader(request);
     }
     if (isBuiltin(request)) return;
     const dep = specifiers.get(`${system} ${request}`);
@@ -147,13 +146,13 @@ function auditSource(root, source, file, dependencies, issues, packageType, esmR
       issues.push({ code: 'missing-import-edge', path: file, detail: request });
       return;
     }
-    if (dep.couldNotResolve || !isRepoPath(dep.resolved)) return;
+    if (dep.couldNotResolve || !isLocalDependency(dep.resolved, files)) return;
     if (system === 'es6') {
       esmRequests.push({ path: file, detail: request, resolved: dep.resolved });
       return;
     }
     try {
-      if (matchesResolution(root, dep.resolved, requireFromFile.resolve(request), trackedPackages)) return;
+      if (requireFromFile.resolve(request) === resolve(root, dep.resolved)) return;
     } catch {
       // Node may reject a path the graph resolver accepts.
     }
@@ -167,29 +166,66 @@ function auditSource(root, source, file, dependencies, issues, packageType, esmR
       const property = memberName(parent);
       if (property !== null && !loaderCapabilities.get(name)?.has(property)) return;
     }
-    issues.push({ code: 'unverified-module-loader', path: file, detail: name });
+    unverifiedLoader(name);
   }
   const esm = ({ source: request, specifiers }) => {
     if (request) check(request, 'es6', specifiers);
   };
   ancestor(ast, {
-    ImportDeclaration: esm,
+    ImportDeclaration(node) {
+      for (const { local } of node.specifiers) {
+        if (commonJSBindings.has(local.name)) unverifiedLoader(local.name);
+      }
+      esm(node);
+    },
     ExportNamedDeclaration: esm,
     ExportAllDeclaration: esm,
     ImportExpression: esm,
     Identifier(node, _state, ancestors) {
-      if (node.name === 'process' || isGlobal(node)) auditObjectAccess(node, ancestors.at(-2), node.name);
+      const parent = ancestors.at(-2);
+      if (node.name === 'process' || isGlobal(node, commonJS)) {
+        auditObjectAccess(node, parent, node.name);
+      } else if (commonJSBindings.has(node.name)) {
+        if (parent.type === 'UnaryExpression' && parent.operator === 'typeof') return;
+        if (commonJS && node.name === 'require' && directlyCalled(node, parent)) return;
+        if (commonJS && node.name === 'module' && parent.type === 'MemberExpression' && parent.object === node) {
+          if (ordinaryModuleProperties.has(memberName(parent))) return;
+          if (isModuleRequire(parent) && directlyCalled(parent, ancestors.at(-3))) return;
+        }
+        unverifiedLoader(node.name);
+      } else if (commonJS && node.name === 'arguments' &&
+          !ancestors.some(({ type }) => type === 'FunctionDeclaration' || type === 'FunctionExpression')) {
+        unverifiedLoader(node.name);
+      }
+    },
+    VariablePattern(node) {
+      if (commonJSBindings.has(node.name)) unverifiedLoader(node.name);
+    },
+    ObjectPattern(node) {
+      for (const property of node.properties) {
+        if (property.type !== 'Property') continue;
+        const name = property.computed ? literal(property.key) : property.key.name ?? literal(property.key);
+        if (loaderProperties.has(name)) unverifiedLoader(name);
+      }
+    },
+    ThisExpression(node, _state, ancestors) {
+      if (commonJS) auditObjectAccess(node, ancestors.at(-2), 'this');
     },
     MemberExpression(node, _state, ancestors) {
       const name = memberName(node);
-      if (isGlobal(node) || (name === 'process' && isGlobal(node.object))) {
+      if (isGlobal(node, commonJS) || (name === 'process' && isGlobal(node.object, commonJS))) {
         auditObjectAccess(node, ancestors.at(-2), name);
       }
+      if (loaderProperties.has(name) &&
+          !(commonJS && isModuleRequire(node) && directlyCalled(node, ancestors.at(-2)))) {
+        unverifiedLoader(name);
+      }
     },
-    CallExpression({ callee, arguments: args }) {
-      if (callee.type === 'Identifier' && callee.name === 'require') check(args[0], 'cjs');
-      if (callee.type === 'MemberExpression' && callee.object.name === 'module' && memberName(callee) === 'require') {
-        check(args[0], 'cjs');
+    CallExpression(node) {
+      const { callee } = node;
+      if (!commonJS || node.optional) return;
+      if ((callee.type === 'Identifier' && callee.name === 'require') || isModuleRequire(callee)) {
+        check(node.arguments[0], 'cjs');
       }
     },
   });
@@ -225,12 +261,11 @@ export async function nodeImportGraph({ root, checks, files }) {
       baseDir: root,
       outputType: 'json',
       moduleSystems: ['es6', 'cjs'],
+      exoticRequireStrings: ['module.require'],
       doNotFollow: { path: external },
     });
     const { modules } = JSON.parse(result.output);
     const graph = new Map(modules.map((module) => [module.source, module]));
-    const trackedPackages = new Set([...files].map(installedPackage).filter(Boolean));
-    const opaqueEdges = [];
     const esmRequests = [];
     const packageTypes = new Map();
     const visited = new Set(entries);
@@ -247,30 +282,26 @@ export async function nodeImportGraph({ root, checks, files }) {
       try {
         const type = extname(path) === '.js' ? packageTypeAt(root, posix.dirname(path), files, packageTypes) : undefined;
         auditSource(root, readFileSync(resolve(root, path), 'utf8'), path, module.dependencies,
-          issues, type, esmRequests, trackedPackages);
+          issues, type, esmRequests, files);
       } catch {
         issues.push({ code: 'parse-failure', path });
       }
       for (const dependency of module.dependencies) {
         const { resolved, coreModule, couldNotResolve } = dependency;
         if (coreModule) continue;
-        if (couldNotResolve || !isRepoPath(resolved)) {
+        if (couldNotResolve) {
           issues.push({ code: 'resolution-failure', path, detail: dependency.module });
           continue;
         }
-        const pkg = installedPackage(resolved);
-        if (pkg && !trackedPackages.has(pkg)) {
-          opaqueEdges.push({ path, detail: dependency.module, resolved });
+        if (!isLocalDependency(resolved, files)) {
+          issues.push({ code: 'opaque-external-dependency', path, detail: dependency.module });
           continue;
         }
         edges.push([path, resolved]);
         visited.add(resolved);
       }
     }
-    verifyEsm(root, esmRequests, issues, trackedPackages);
-    if (opaqueEdges.length && hasUnverifiedWorkspace(root, opaqueEdges, files)) {
-      for (const { path, detail } of opaqueEdges) issues.push({ code: 'unverified-workspace-dependency', path, detail });
-    }
+    verifyEsm(root, esmRequests, issues);
   } catch {
     issues.push({ code: 'graph-failure' });
   }
