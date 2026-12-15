@@ -73,6 +73,17 @@ function rawBlobId(file, algorithm, buffer) {
   }
 }
 
+function verifyStatSettings(root, issues) {
+  const checkStat = decoder.decode(git(root, 'config', '--null', '--default=default', '--get', 'core.checkStat'));
+  const trustCtime = decoder.decode(git(root, 'config', '--null', '--type=bool', '--default=true', '--get', 'core.trustctime'));
+  if (checkStat.toLowerCase() !== 'default\0') {
+    issues.push({ code: 'relaxed-git-stat', detail: 'core.checkStat' });
+  }
+  if (trustCtime !== 'true\0') {
+    issues.push({ code: 'relaxed-git-stat', detail: 'core.trustctime' });
+  }
+}
+
 function verifyCheckoutBytes(root, tracked, issues, code, changedBytes = new Set()) {
   if (!tracked.size) return;
   const input = `${[...tracked.keys()].join('\0')}\0`;
@@ -130,6 +141,7 @@ export function readChangeSet(root, { base = 'origin/main', at, auditedAt, confi
   const files = new Set();
   let digest = null;
   const auditChanges = [];
+  const scopedWorktree = at === undefined && auditedAt !== undefined;
   try {
     const checkedOut = commit(root, 'HEAD');
     refs.head = at === undefined ? checkedOut : commit(root, at);
@@ -140,6 +152,7 @@ export function readChangeSet(root, { base = 'origin/main', at, auditedAt, confi
     const bases = decoder.decode(git(root, 'merge-base', '--all', refs.base, refs.head)).trim().split('\n');
     if (bases.length !== 1) throw new Error('Ambiguous merge base.');
     [refs.mergeBase] = bases;
+    if (at !== undefined || scopedWorktree) verifyStatSettings(root, issues);
 
     // Lowercase index tags mark assume-unchanged paths. S marks skip-worktree.
     const tracked = new Map();
@@ -175,8 +188,12 @@ export function readChangeSet(root, { base = 'origin/main', at, auditedAt, confi
       for (const path of untracked) workspaceChanges.push({ status: '?', path });
     }
     changes.push(...workspaceChanges);
-    if (at === undefined && auditedAt !== undefined && !issues.length) {
-      verifyCheckoutBytes(root, tracked, issues, 'worktree-converted-bytes', workspaceBytes);
+    const changedPaths = new Set(changes.map(({ path }) => path));
+    if (scopedWorktree) {
+      // The runner sees the checkout even when Git recorded normalized bytes
+      // in the index or commit. Hash requested files before trusting them.
+      for (const path of changedPaths) workspaceBytes.add(path);
+      if (!issues.length) verifyCheckoutBytes(root, tracked, issues, 'worktree-converted-bytes', workspaceBytes);
     }
 
     let auditDiff;
@@ -193,7 +210,7 @@ export function readChangeSet(root, { base = 'origin/main', at, auditedAt, confi
     }
 
     const fileDigests = [];
-    for (const path of [...new Set(changes.map((change) => change.path))].sort()) {
+    for (const path of [...changedPaths].sort()) {
       const file = resolve(root, path);
       const info = lstatSync(file, { throwIfNoEntry: false });
       if (!info) {

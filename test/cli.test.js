@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -241,6 +241,117 @@ test('audited scope verifies Git-normalized bytes outside the requested worktree
   assert.deepEqual(json('--base', base).fallback, [{ code: 'worktree-converted-bytes', path: 'outside.txt' }]);
   assert.deepEqual(json('--base', base, '--at', 'HEAD').fallback,
     [{ code: 'snapshot-converted-bytes', path: 'outside.txt' }]);
+});
+
+for (const settings of [
+  [['core.checkStat', 'minimal']],
+  [['core.trustctime', 'off']],
+  [['core.checkStat', 'minimal'], ['core.trustctime', 'false']],
+]) {
+  test(`pinned and scoped plans fall back under relaxed Git stat settings (${settings.map(([key]) => key).join(', ')})`, (t) => {
+    const { root, git, write, json, selection, save } = scopedFixture(t);
+    const path = 'outside.txt';
+    const file = join(root, path);
+    const mtime = new Date('2020-01-01T00:00:00Z');
+    write(path, 'original\n');
+    utimesSync(file, mtime, mtime);
+    git('add', path);
+    git('commit', '-qm', 'audit unrelated bytes');
+    selection.scope.auditedAt = git('rev-parse', 'HEAD');
+    save();
+    const args = ['--base', selection.scope.auditedAt];
+    write('lib.js', 'export const x = 2;');
+    git('commit', '-qam', 'change covered source');
+    assert.equal(json(...args).mode, 'selected');
+    assert.equal(json(...args, '--at', 'HEAD').mode, 'selected');
+    for (const [key, value] of settings) git('config', key, value);
+
+    const before = statSync(file);
+    const index = readFileSync(join(root, '.git/index'));
+    write(path, 'modified\n');
+    utimesSync(file, mtime, mtime);
+    const after = statSync(file);
+    assert.equal(after.size, before.size);
+    assert.equal(after.mtimeMs, before.mtimeMs);
+    assert.equal(git('check-attr', '--all', '--', path), '');
+    if (settings.length === 2) {
+      assert.equal(git('diff', '--raw'), '');
+      assert.equal(git('status', '--porcelain'), '');
+    }
+
+    const expected = settings.map(([detail]) => ({ code: 'relaxed-git-stat', detail }));
+    for (const plan of [json(...args), json(...args, '--at', 'HEAD')]) {
+      assert.equal(plan.mode, 'full');
+      assert.deepEqual(plan.fallback.filter(({ code }) => code === 'relaxed-git-stat'), expected);
+    }
+    delete selection.scope;
+    save();
+    assert.deepEqual(json(...args, '--at', 'HEAD').fallback.filter(({ code }) => code === 'relaxed-git-stat'), expected);
+    assert.ok(!json(...args).fallback.some(({ code }) => code === 'relaxed-git-stat'));
+
+    if (settings.length === 2) {
+      writeFileSync(join(root, '.git/index'), index);
+      git('config', 'core.checkStat', 'default');
+      git('config', 'core.trustctime', 'yes');
+      assert.match(git('diff', '--raw'), /outside\.txt/);
+      assert.deepEqual(json(...args, '--at', 'HEAD').fallback, [{ code: 'snapshot-worktree-dirty' }]);
+    }
+  });
+}
+
+test('audited scope selects and fingerprints the raw bytes of covered CRLF edits after staging', (t) => {
+  const { root, git, write, json, selection, save } = scopedFixture(t);
+  write('.gitattributes', 'lib.js text\n');
+  git('add', '.gitattributes');
+  git('commit', '-qm', 'audit the conversion rule');
+  const audit = git('rev-parse', 'HEAD');
+  selection.scope.auditedAt = audit;
+  save();
+  const args = ['--base', audit];
+  const lf = 'export const x = 2;\n';
+  const crlf = 'export const x = 2;\r\n';
+  write('lib.js', crlf);
+  const unstaged = json(...args);
+  assert.equal(unstaged.mode, 'selected');
+  assert.deepEqual(unstaged.selectedChecks.map(({ path }) => path), ['app.test.js', 'smoke.test.js']);
+  const unstagedDiff = git('diff', '--raw');
+  write('lib.js', lf);
+  assert.equal(git('diff', '--raw'), unstagedDiff);
+  assert.notEqual(json(...args).fingerprint, unstaged.fingerprint);
+  write('lib.js', crlf);
+  git('add', 'lib.js');
+  assert.equal(git('diff', '--raw'), '');
+  const stagedDiff = git('diff', '--cached', '--raw');
+  assert.equal(readFileSync(join(root, 'lib.js'), 'utf8'), crlf);
+  const staged = json(...args);
+  assert.equal(staged.mode, 'selected');
+  assert.deepEqual(staged.selectedChecks, unstaged.selectedChecks);
+
+  write('lib.js', lf);
+  assert.equal(git('diff', '--raw'), '');
+  assert.equal(git('diff', '--cached', '--raw'), stagedDiff);
+  const normalized = json(...args);
+  assert.deepEqual(normalized.selectedChecks, staged.selectedChecks);
+  assert.notEqual(normalized.fingerprint, staged.fingerprint);
+  write('lib.js', 'export const x = 3;\r\n');
+  const bothDiff = git('diff', '--raw');
+  assert.notEqual(bothDiff, '');
+  const both = json(...args);
+  assert.deepEqual(both.selectedChecks, staged.selectedChecks);
+  write('lib.js', 'export const x = 3;\n');
+  assert.equal(git('diff', '--raw'), bothDiff);
+  assert.notEqual(json(...args).fingerprint, both.fingerprint);
+
+  write('lib.js', crlf);
+  git('commit', '-qm', 'commit the staged bytes');
+  assert.equal(git('status', '--porcelain'), '');
+  const committed = json(...args);
+  assert.equal(committed.mode, 'selected');
+  assert.deepEqual(committed.selectedChecks, staged.selectedChecks);
+  assert.deepEqual(json(...args, '--at', 'HEAD').fallback, [{ code: 'snapshot-converted-bytes', path: 'lib.js' }]);
+  write('lib.js', lf);
+  assert.notEqual(json(...args).fingerprint, committed.fingerprint);
+  assert.equal(json(...args, '--at', 'HEAD').mode, 'selected');
 });
 
 test('audited scope resolves exact commits and ancestry with Git replacements disabled', (t) => {
