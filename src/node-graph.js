@@ -14,13 +14,18 @@ const external = '(^|/)node_modules/';
 const installed = new RegExp(external);
 const version = ['dependency-cruiser', 'acorn', 'acorn-walk']
   .map((name) => `${name}@${manifest.dependencies[name]}`).join('/');
-const loaderCapabilities = new Map([
-  ['module', new Set(['createRequire', 'Module', 'default', 'register', 'registerHooks'])],
-  ['process', new Set(['getBuiltinModule', 'mainModule', 'binding', 'default'])],
+const loaderBuiltins = new Set(['module', 'process']);
+const ordinaryProcessProperties = new Set([
+  'arch', 'argv', 'cwd', 'env', 'execPath', 'exit', 'exitCode', 'hrtime', 'pid',
+  'platform', 'stderr', 'stdin', 'stdout', 'uptime', 'version', 'versions',
 ]);
 const globalNames = new Set(['global', 'globalThis']);
 const commonJSBindings = new Set(['require', 'module']);
-const loaderProperties = new Set(['require', 'createRequire', 'getBuiltinModule', '_load']);
+const loaderProperties = new Set(['require', 'createRequire', 'getBuiltinModule', '_load', '_preloadModules']);
+const receiverScopes = new Set([
+  'FunctionDeclaration', 'FunctionExpression', 'ClassDeclaration', 'ClassExpression',
+  'PropertyDefinition', 'StaticBlock',
+]);
 // These values are application/test metadata and leave Node's resolver in its
 // default mode. Do not try to interpret runtime options meant for Node itself.
 const safeNodeEnvironment = new Set(['NODE_ENV', 'NODE_TEST_CONTEXT']);
@@ -112,6 +117,31 @@ function isModuleRequire(node) {
     node.object.type === 'Identifier' && node.object.name === 'module' && node.property.name === 'require';
 }
 
+function bindsConstructorInstance(node, ancestors) {
+  const call = ancestors.at(-2);
+  if (call.type !== 'CallExpression' || call.optional || call.arguments[0] !== node) return false;
+  const { callee } = call;
+  if (callee.type !== 'MemberExpression' || callee.optional || memberName(callee) !== 'bind') return false;
+  const method = callee.object;
+  if (method.type !== 'MemberExpression' || method.computed || method.optional ||
+      method.object.type !== 'ThisExpression' || method.property.type !== 'Identifier') return false;
+
+  // Arrows inherit the receiver. Ordinary functions and nested class
+  // initializers do not prove they are using this constructor's instance.
+  const index = ancestors.findLastIndex(({ type }) => receiverScopes.has(type));
+  const scope = ancestors[index];
+  if (index < 3 || scope.type !== 'FunctionExpression' || scope.body !== ancestors[index + 1]) return false;
+  const constructor = ancestors[index - 1];
+  const owner = ancestors[index - 3];
+  if (constructor.type !== 'MethodDefinition' || constructor.kind !== 'constructor' || owner.superClass !== null) {
+    return false;
+  }
+  const matching = owner.body.body.filter((member) => !member.static &&
+    (member.computed || (member.key?.name ?? literal(member.key)) === method.property.name));
+  return matching.length === 1 && matching[0].type === 'MethodDefinition' &&
+    matching[0].kind === 'method' && !matching[0].computed;
+}
+
 // The cruiser can recover from invalid syntax and can silently omit computed
 // loads. Check whether each dependency we find with the strict AST was extracted.
 function auditSource(root, source, file, dependencies, issues, packageType, esmRequests, files) {
@@ -125,20 +155,13 @@ function auditSource(root, source, file, dependencies, issues, packageType, esmR
   const specifiers = new Map(dependencies.map((dep) => [`${dep.moduleSystem} ${dep.module}`, dep]));
   const requireFromFile = createRequire(resolve(root, file));
   const unverifiedLoader = (detail) => issues.push({ code: 'unverified-module-loader', path: file, detail });
-  function check(node, system, bindings) {
+  function check(node, system) {
     const request = literal(node);
     if (request === null) {
       issues.push({ code: 'computed-import', path: file });
       return;
     }
-    const capabilities = loaderCapabilities.get(request.replace(/^node:/, ''));
-    if (capabilities && (!bindings || bindings.some(({ type, imported, local }) => {
-      const name = imported ?? local;
-      return type === 'ImportNamespaceSpecifier' || type === 'ImportDefaultSpecifier' ||
-        capabilities.has(name?.name ?? name?.value);
-    }))) {
-      unverifiedLoader(request);
-    }
+    if (loaderBuiltins.has(request.replace(/^node:/, ''))) unverifiedLoader(request);
     if (isBuiltin(request)) return;
     const dep = specifiers.get(`${system} ${request}`);
     if (!dep) {
@@ -163,12 +186,12 @@ function auditSource(root, source, file, dependencies, issues, packageType, esmR
     if (parent.type === 'UnaryExpression' && parent.operator === 'typeof') return;
     if (parent.type === 'MemberExpression' && parent.object === node) {
       const property = memberName(parent);
-      if (property !== null && !loaderCapabilities.get(name)?.has(property)) return;
+      if (property !== null && (name !== 'process' || ordinaryProcessProperties.has(property))) return;
     }
     unverifiedLoader(name);
   }
-  const esm = ({ source: request, specifiers }) => {
-    if (request) check(request, 'es6', specifiers);
+  const esm = ({ source: request }) => {
+    if (request) check(request, 'es6');
   };
   ancestor(ast, {
     ImportDeclaration(node) {
@@ -208,7 +231,9 @@ function auditSource(root, source, file, dependencies, issues, packageType, esmR
       }
     },
     ThisExpression(node, _state, ancestors) {
-      if (commonJS) auditObjectAccess(node, ancestors.at(-2), 'this');
+      if (commonJS && !bindsConstructorInstance(node, ancestors)) {
+        auditObjectAccess(node, ancestors.at(-2), 'this');
+      }
     },
     MemberExpression(node, _state, ancestors) {
       const name = memberName(node);

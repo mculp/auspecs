@@ -313,6 +313,7 @@ for (const [label, createLoader, actual, extension] of [
   ['the CommonJS wrapper arguments', "const load = arguments[1];", 'value.cjs', 'cjs'],
   ['a shadowed require binding', "function factory(require) { return require; } const load = factory(module.require.bind(module));", 'value.cjs', 'cjs'],
   ['sloppy this.process access', "function factory() { return this.process.getBuiltinModule('node:module').createRequire(__filename); } const load = factory();", 'value.cjs', 'cjs'],
+  ['sloppy this.process in a nested ordinary function', "function outer() { function inner() { return this.process.getBuiltinModule('node:module').createRequire(__filename); } return inner(); } const load = outer();", 'value.cjs', 'cjs'],
   ['receiver-independent loader property access', "const container = { receiver: process }; const get = container.receiver.getBuiltinModule; const load = get('node:module').createRequire(__filename);", 'value.cjs', 'cjs'],
   ['an aliased named factory', "import { createRequire as factory } from 'node:module'; const load = factory(import.meta.url);", 'value.cjs', 'mjs'],
   ['a namespace factory with an altered base', "import * as Module from 'node:module'; const load = Module.createRequire(new URL('./sub/check.cjs', import.meta.url));", 'sub/value.cjs', 'mjs'],
@@ -340,6 +341,108 @@ for (const [label, createLoader, actual, extension] of [
     assert.equal(result.mode, 'full');
     assert.deepEqual(result.selectedChecks.map(({ path }) => path), [consumer, 'direct.test.cjs', 'other.test.js']);
     assert.ok(result.fallback.some(({ code, path }) => code === 'unverified-module-loader' && path === consumer));
+  });
+}
+
+for (const [builtin, binding, argument, assertion] of [
+  ['node:module', '_load', 'target', 'globalThis.fixtureValue'],
+  ['node:module', '_preloadModules', '[target]', 'globalThis.fixtureValue'],
+  ['node:process', 'getBuiltinModule', "'node:module'", "loaded.createRequire(import.meta.url)(target)"],
+]) {
+  for (const reexport of [false, true]) {
+    const form = reexport ? 're-export' : 'named import';
+    test(`falls back for a ${form} of ${builtin} ${binding} under an alias`, (t) => {
+      const { root, config, git, write, json } = fixture(t);
+      const consumer = 'consumer.test.mjs';
+      const source = reexport ? 'loader.mjs' : consumer;
+      if (reexport) write(source, `export { ${binding} as loader } from '${builtin}';`);
+      write('value.cjs', 'module.exports = globalThis.fixtureValue = 1;');
+      write('direct.test.cjs', "require('./value.cjs');");
+      write(consumer, `
+        import assert from 'node:assert/strict';
+        import { fileURLToPath } from 'node:url';
+        import { ${reexport ? 'loader' : binding} as invoke } from '${reexport ? './loader.mjs' : builtin}';
+        const target = fileURLToPath(new URL('./value.cjs', import.meta.url));
+        const loaded = invoke(${argument});
+        assert.equal(${assertion}, 1);
+      `);
+      inventory(config, consumer, 'direct.test.cjs', 'other.test.js');
+      git('add', '.');
+      git('commit', '-qm', 'builtin alias fixture');
+      const options = { cwd: root, encoding: 'utf8' };
+      const before = spawnSync(process.execPath, [consumer], options);
+      write('value.cjs', 'module.exports = globalThis.fixtureValue = 2;');
+      if (before.status === 0) {
+        assert.match(spawnSync(process.execPath, [consumer], options).stderr, /AssertionError/);
+      } else {
+        // Undocumented loader exports may disappear on another Node release.
+        assert.ok(before.stderr.includes(`does not provide an export named '${binding}'`), before.stderr);
+      }
+      const plan = json('--base', 'HEAD');
+      assert.equal(plan.mode, 'full');
+      assert.equal(plan.selectedChecks.length, 3);
+      assert.ok(plan.fallback.some(({ code, path, detail }) =>
+        code === 'unverified-module-loader' && path === source && detail === builtin));
+    });
+  }
+}
+
+test('named imports and re-exports from loader built-ins share the same fallback', (t) => {
+  const { config, git, write, json } = fixture(t);
+  write('consumer.test.mjs', "import { isBuiltin } from 'node:module'; import './process.mjs'; void isBuiltin;");
+  write('process.mjs', "export { cwd as workingDirectory } from 'node:process';");
+  inventory(config, 'consumer.test.mjs', 'legacy.test.cjs');
+  git('add', '.');
+  git('commit', '-qm', 'loader builtin fixture');
+  write('legacy.cjs', 'module.exports = 2;');
+  const plan = json('--base', 'HEAD');
+  assert.equal(plan.mode, 'full');
+  assert.deepEqual(plan.fallback, [
+    { code: 'unverified-module-loader', path: 'consumer.test.mjs', detail: 'node:module' },
+    { code: 'unverified-module-loader', path: 'process.mjs', detail: 'node:process' },
+  ]);
+});
+
+for (const [label, base, initializer, mode] of [
+  ['base constructor', '', 'this.callback = this.onReady.bind(this);', 'selected'],
+  ['constructor arrow', '', 'this.callback = (() => this.onReady.bind(this))();', 'selected'],
+  ['ordinary nested function', '', `
+    function bind() { return this.onReady.bind(this); }
+    this.callback = bind.call({ onReady() { return true; } });
+  `, 'full'],
+  ['derived constructor', 'extends class {}', 'super(); this.callback = this.onReady.bind(this);', 'full'],
+  ['escaped constructor instance', '', 'this.callback = (() => this.onReady).call(this);', 'full'],
+  ['computed constructor method', '', "const name = 'onReady'; this.callback = this[name].bind(this);", 'full'],
+]) {
+  test(`checks callback receiver scope for ${label}`, (t) => {
+    const { root, config, git, write, json } = fixture(t);
+    write('service.cjs', `
+      const { EventEmitter } = require('node:events');
+      class Service ${base} {
+        constructor() { ${initializer} this.events = new EventEmitter(); }
+        onReady() { return true; }
+      }
+      module.exports = Service;
+    `);
+    write('service.test.cjs', `
+      const assert = require('node:assert/strict');
+      const Service = require('./service.cjs');
+      assert.equal(new Service().callback(), true);
+    `);
+    inventory(config, 'legacy.test.cjs', 'other.test.js', 'service.test.cjs');
+    git('add', '.');
+    git('commit', '-qm', 'callback receiver fixture');
+    assert.equal(spawnSync(process.execPath, ['service.test.cjs'], { cwd: root }).status, 0);
+    write('legacy.cjs', 'module.exports = 2;');
+    const plan = json('--base', 'HEAD');
+    assert.equal(plan.mode, mode, JSON.stringify(plan.fallback));
+    if (mode === 'selected') {
+      assert.deepEqual(plan.selectedChecks.map(({ path }) => path), ['legacy.test.cjs']);
+      assert.deepEqual(plan.fallback, []);
+    } else {
+      assert.equal(plan.selectedChecks.length, 3);
+      assert.deepEqual(plan.fallback, [{ code: 'unverified-module-loader', path: 'service.cjs', detail: 'this' }]);
+    }
   });
 }
 
