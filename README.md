@@ -4,7 +4,33 @@ Auspex is one planner that picks the tests a change can affect for local runs an
 
 Local runs and CI both pay for tests a change cannot affect. Auspex aims to reduce that cost with deterministic plans, a reason for every selection, full-suite fallback on uncertainty, shadow mode before trust, and runner-agnostic adapters.
 
-Status: design stage. Nothing is built.
+The planner core and Node import provider are available for local plans. Runner adapters and CI are future work.
+
+## Plan Node checks
+
+Use Node.js 22.20+ on the Node 22 line, Node 24, or Node 26 and later. Run `npm ci` in Auspex, then give the CLI a complete inventory for the target repository. For example, an `auspex.json` in that repository could contain
+
+```json
+{
+  "checks": [
+    { "id": "stats", "path": "test/stats.test.js" },
+    { "id": "smoke", "path": "test/smoke.test.js", "always": true }
+  ],
+  "policy": {
+    "readRules": [{ "glob": "fixtures/**/*.json", "readers": ["src/stats.js"] }],
+    "fullSuiteOn": ["test/setup.js"]
+  }
+}
+```
+
+```sh
+node bin/auspex.js --root /path/to/repo --dry
+node bin/auspex.js --root /path/to/repo --json
+```
+
+By default the CLI uses the merge base with `origin/main` and includes committed, staged, unstaged, and non-ignored untracked changes. Use `--base REF` to pick another base, `--config FILE` to pick another inventory and policy file, or `--at REF` to plan for the matching clean checkout. Both output modes report selections and fallback reasons. A successful command means it produced a plan.
+
+The Node provider follows JavaScript imports and re-exports, including literal dynamic imports and CommonJS requires. The inventory owner supplies read rules for filesystem reads, assets, and shared configuration, and full-suite rules for repository-specific setup. The provider cannot discover arbitrary runtime reads, generated dependencies, or custom loaders. Unresolved imports, computed imports the provider sees, and incomplete diffs produce full-suite plans. Run `npm test` to verify the planner and CLI.
 
 - [Design](docs/design.md)
 - [Validation](docs/validation.md)
