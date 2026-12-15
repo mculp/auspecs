@@ -21,7 +21,6 @@ const loaderCapabilities = new Map([
 const globalNames = new Set(['global', 'globalThis']);
 const commonJSBindings = new Set(['require', 'module']);
 const loaderProperties = new Set(['require', 'createRequire', 'getBuiltinModule', '_load']);
-const ordinaryModuleProperties = new Set(['exports', 'id', 'filename', 'loaded']);
 // These values are application/test metadata and leave Node's resolver in its
 // default mode. Do not try to interpret runtime options meant for Node itself.
 const safeNodeEnvironment = new Set(['NODE_ENV', 'NODE_TEST_CONTEXT']);
@@ -189,7 +188,7 @@ function auditSource(root, source, file, dependencies, issues, packageType, esmR
         if (parent.type === 'UnaryExpression' && parent.operator === 'typeof') return;
         if (commonJS && node.name === 'require' && directlyCalled(node, parent)) return;
         if (commonJS && node.name === 'module' && parent.type === 'MemberExpression' && parent.object === node) {
-          if (ordinaryModuleProperties.has(memberName(parent))) return;
+          if (memberName(parent) === 'exports') return;
           if (isModuleRequire(parent) && directlyCalled(parent, ancestors.at(-3))) return;
         }
         unverifiedLoader(node.name);

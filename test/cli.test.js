@@ -356,6 +356,27 @@ test('direct literal require and module.require with ordinary built-ins still pr
   assert.deepEqual(result.selectedChecks.map(({ path }) => path), ['direct.test.cjs', 'module.test.cjs']);
 });
 
+test('changing module metadata can rebase a direct literal require', (t) => {
+  const { root, config, git, write, json } = fixture(t);
+  write('value.cjs', 'module.exports = 7;');
+  write('sub/value.cjs', 'module.exports = 1;');
+  write('direct.test.cjs', "require('./sub/value.cjs');");
+  write('consumer.test.cjs', `
+    module.filename = __dirname + '/sub/consumer.cjs';
+    require('node:assert/strict').equal(require('./value.cjs'), 1);
+  `);
+  inventory(config, 'consumer.test.cjs', 'direct.test.cjs', 'other.test.js');
+  git('add', '.');
+  git('commit', '-qm', 'rebased CommonJS fixture');
+  assert.equal(spawnSync(process.execPath, ['consumer.test.cjs'], { cwd: root }).status, 0);
+  write('sub/value.cjs', 'module.exports = 2;');
+  assert.match(spawnSync(process.execPath, ['consumer.test.cjs'], { cwd: root, encoding: 'utf8' }).stderr, /AssertionError/);
+  const plan = json('--base', 'HEAD');
+  assert.equal(plan.mode, 'full');
+  assert.equal(plan.selectedChecks.length, 3);
+  assert.deepEqual(plan.fallback, [{ code: 'unverified-module-loader', path: 'consumer.test.cjs', detail: 'module' }]);
+});
+
 function instrumentedPlan(root, config, setup) {
   const driver = join(dirname(root), 'instrumented-plan.mjs');
   writeFileSync(driver, `
