@@ -1,12 +1,27 @@
 #!/usr/bin/env node
 import { readFileSync, realpathSync } from 'node:fs';
-import { relative, resolve } from 'node:path';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { readChangeSet, repositoryRoot } from '../src/git.js';
 import { nodeImportGraph } from '../src/node-graph.js';
 import { createPlan } from '../src/planner.js';
+import { relativeGitPath } from '../src/repo-path.js';
 
 const usage = 'Usage: auspex [--dry | --json] [--root DIR] [--config FILE] [--base REF] [--at REF]';
+const implementation = [
+  import.meta.url,
+  ...['git.js', 'node-graph.js', 'planner.js', 'repo-path.js']
+    .map((file) => new URL(`../src/${file}`, import.meta.url)),
+];
+
+function flagChangedFiles(changeSet, root, files, code) {
+  const changedPaths = new Set(changeSet.changes.flatMap(({ path, from }) => [path, from]));
+  const paths = new Set(files.map((file) => relativeGitPath(root, file)));
+  for (const path of paths) {
+    if (path && changedPaths.has(path)) changeSet.issues.push({ code, path });
+  }
+}
 
 function describe({ code, path, from, detail, via }) {
   const reason = [code.replaceAll('-', ' ')];
@@ -66,12 +81,8 @@ async function main() {
       changeSet.issues.push({ code: 'worktree-changed-during-planning' });
     }
   }
-  const configPaths = new Set([configPath, realpathSync(configPath)].map((path) => relative(root, path)));
-  for (const path of configPaths) {
-    if (changeSet.changes.some((change) => change.path === path || change.from === path)) {
-      changeSet.issues.push({ code: 'selector-policy', path });
-    }
-  }
+  flagChangedFiles(changeSet, root, [configPath, realpathSync(configPath)], 'selector-policy');
+  flagChangedFiles(changeSet, root, implementation.map(fileURLToPath), 'selector-implementation');
   if (readFileSync(configPath, 'utf8') !== configBytes) {
     throw new Error('The check inventory or policy changed during planning. Retry.');
   }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -114,6 +114,106 @@ test('follows a dynamic import with a static template', (t) => {
     [{ code: 'import', path: 'lazy.js', via: ['app.test.js', 'lazy.js'] }]);
 });
 
+function inventory(config, ...paths) {
+  writeFileSync(config, JSON.stringify({ checks: paths.map((path) => ({ id: path, path })) }));
+}
+
+for (const [label, consumer, direct, filename] of [
+  ['workspace require', "require('local-dep')", "require('./packages/local-dep/actual.cjs')", 'consumer.test.cjs'],
+  ['workspace import', "await import('local-dep')", "await import('./packages/local-dep/actual.cjs')", 'consumer.test.mjs'],
+  ['conditional package imports', "require('#local')", "require('./packages/local-dep/actual.cjs')", 'consumer.test.cjs'],
+]) {
+  test(`falls back when ${label} resolves differently in Node`, (t) => {
+    const { root, config, git, write, json } = fixture(t);
+    const actual = 'packages/local-dep/actual.cjs';
+    const esm = filename.endsWith('.mjs');
+    const assertImport = esm ? "const assert = (await import('node:assert/strict')).default;" :
+      "const assert = require('node:assert/strict');";
+    write('.gitignore', '/node_modules/\n');
+    write('package.json', JSON.stringify({
+      private: true, workspaces: ['packages/*'],
+      imports: { '#local': { node: `./${actual}`, default: './packages/local-dep/legacy.cjs' } },
+    }));
+    write('packages/local-dep/package.json', JSON.stringify({
+      name: 'local-dep', main: './legacy.cjs', exports: { import: './actual.cjs', require: './actual.cjs' },
+    }));
+    write(actual, 'module.exports = 1;');
+    write('packages/local-dep/legacy.cjs', 'module.exports = 7;');
+    write(filename, `${assertImport} assert.equal((${consumer})${esm ? '.default' : ''}, 1);`);
+    write('direct.test.cjs', direct.replace(/^await import/, 'require'));
+    inventory(config, filename, 'direct.test.cjs', 'other.test.js');
+    git('add', '.');
+    git('commit', '-qm', 'package fixture');
+    mkdirSync(join(root, 'node_modules'));
+    symlinkSync(join(root, 'packages/local-dep'), join(root, 'node_modules/local-dep'), 'junction');
+    assert.equal(spawnSync(process.execPath, [filename], { cwd: root }).status, 0);
+    write(actual, 'module.exports = 2;');
+    assert.match(spawnSync(process.execPath, [filename], { cwd: root, encoding: 'utf8' }).stderr, /AssertionError/);
+    const plan = json('--base', 'HEAD');
+    assert.equal(plan.mode, 'full');
+    assert.deepEqual(plan.selectedChecks.map(({ path }) => path), [filename, 'direct.test.cjs', 'other.test.js']);
+    assert.ok(plan.fallback.some(({ code, path }) => code === 'resolution-failure' && path === filename));
+  });
+}
+
+test('preserves pruning for a Node-verified workspace edge', (t) => {
+  const { root, config, git, write, json } = fixture(t);
+  write('.gitignore', '/node_modules/\n');
+  write('packages/local-dep/package.json', '{"name":"local-dep","main":"./actual.cjs","exports":"./actual.cjs"}');
+  write('packages/local-dep/actual.cjs', 'module.exports = 1;');
+  write('consumer.test.cjs', "require('local-dep');");
+  inventory(config, 'consumer.test.cjs', 'other.test.js');
+  git('add', '.');
+  git('commit', '-qm', 'package fixture');
+  mkdirSync(join(root, 'node_modules'));
+  symlinkSync(join(root, 'packages/local-dep'), join(root, 'node_modules/local-dep'), 'junction');
+  write('packages/local-dep/actual.cjs', 'module.exports = 2;');
+  const result = json('--base', 'HEAD');
+  assert.equal(result.mode, 'selected', JSON.stringify(result.fallback));
+  assert.deepEqual(result.selectedChecks.map(({ path }) => path), ['consumer.test.cjs']);
+});
+
+test('preserves pruning when an installed external package has separate entry points', (t) => {
+  const { config, git, write, json } = fixture(t);
+  write('.gitignore', '/node_modules/\n');
+  write('node_modules/ext-dep/package.json', '{"name":"ext-dep","main":"./legacy.cjs","exports":"./actual.mjs"}');
+  write('node_modules/ext-dep/legacy.cjs', 'module.exports = 7;');
+  write('node_modules/ext-dep/actual.mjs', 'export default 1;');
+  write('app.test.js', "import 'ext-dep'; import './lib.js';");
+  inventory(config, 'app.test.js', 'other.test.js');
+  git('add', '.');
+  git('commit', '-qm', 'external package fixture');
+  write('lib.js', 'export const x = 2;');
+  const result = json('--base', 'HEAD');
+  assert.equal(result.mode, 'selected', JSON.stringify(result.fallback));
+  assert.deepEqual(result.selectedChecks.map(({ path }) => path), ['app.test.js']);
+});
+
+for (const [label, createLoader, actual, extension] of [
+  ['an aliased named factory', "import { createRequire as factory } from 'node:module'; const load = factory(import.meta.url);", 'value.cjs', 'mjs'],
+  ['a namespace factory with an altered base', "import * as Module from 'node:module'; const load = Module.createRequire(new URL('./sub/check.cjs', import.meta.url));", 'sub/value.cjs', 'mjs'],
+  ['a destructured CommonJS factory', "const { createRequire: factory } = require('module'); const load = factory(__filename);", 'value.cjs', 'cjs'],
+]) {
+  test(`falls back on ${label} with an already mapped dependency`, (t) => {
+    const { root, config, git, write, json } = fixture(t);
+    const consumer = `consumer.test.${extension}`;
+    write('value.cjs', 'module.exports = 1;');
+    write(actual, 'module.exports = 1;');
+    write('direct.test.cjs', `require('./${actual}');`);
+    write(consumer, `${createLoader} load('node:assert/strict').equal(load('./value.cjs'), 1);`);
+    inventory(config, consumer, 'direct.test.cjs', 'other.test.js');
+    git('add', '.');
+    git('commit', '-qm', 'loader fixture');
+    assert.equal(spawnSync(process.execPath, [consumer], { cwd: root }).status, 0);
+    write(actual, 'module.exports = 2;');
+    assert.match(spawnSync(process.execPath, [consumer], { cwd: root, encoding: 'utf8' }).stderr, /AssertionError/);
+    const result = json('--base', 'HEAD');
+    assert.equal(result.mode, 'full');
+    assert.deepEqual(result.selectedChecks.map(({ path }) => path), [consumer, 'direct.test.cjs', 'other.test.js']);
+    assert.ok(result.fallback.some(({ code, path }) => code === 'unverified-module-loader' && path === consumer));
+  });
+}
+
 test('retains both sides of renames and deletions in Git plans', (t) => {
   const { root, git, json } = fixture(t);
   git('mv', 'lazy.js', 'renamed\tlazy.js');
@@ -157,13 +257,80 @@ test('pinned checkout mode requires the requested commit and a clean checkout', 
   assert.deepEqual(json('--at', 'HEAD').fallback, [{ code: 'snapshot-worktree-dirty' }]);
 });
 
-test('uses full suite when the active policy file changes', (t) => {
-  const { write, run, git } = fixture(t);
-  write('custom.json', '{"checks":[{"id":"app","path":"app.test.js"}]}');
-  git('add', 'custom.json');
-  const result = JSON.parse(run('--json', '--config', 'custom.json'));
+test('pinned checkout catches bytes hidden by an effective nested ident attribute', (t) => {
+  const { root, config, git, write, json } = fixture(t);
+  const hidden = 'nested/value.cjs';
+  write('.gitattributes', '*.txt text\n');
+  write('nested/.gitattributes', '*.cjs ident\n');
+  write(hidden, "module.exports = '$Id$';");
+  write('affected.test.cjs', "require('node:assert/strict').equal(require('./nested/value.cjs'), '$' + 'Id$');");
+  inventory(config, 'affected.test.cjs', 'app.test.js', 'other.test.js');
+  git('add', '.');
+  git('commit', '-qm', 'conversion fixture');
+  write('lib.js', 'export const x = 2;');
+  git('commit', '-qam', 'mapped change');
+  assert.equal(spawnSync(process.execPath, ['affected.test.cjs'], { cwd: root }).status, 0);
+  const before = json('--at', 'HEAD', '--base', 'HEAD^');
+  assert.equal(before.mode, 'selected');
+  assert.deepEqual(before.selectedChecks.map(({ path }) => path), ['app.test.js']);
+  write(hidden, "module.exports = '$Id: changed $';");
+  git('diff', '--exit-code', '--', hidden);
+  assert.match(spawnSync(process.execPath, ['affected.test.cjs'], { cwd: root, encoding: 'utf8' }).stderr, /AssertionError/);
+  const result = json('--at', 'HEAD', '--base', 'HEAD^');
   assert.equal(result.mode, 'full');
-  assert.ok(result.fallback.some(({ code, path }) => code === 'selector-policy' && path === 'custom.json'));
+  assert.deepEqual(result.selectedChecks.map(({ path }) => path), ['affected.test.cjs', 'app.test.js', 'other.test.js']);
+  assert.deepEqual(result.fallback, [{ code: 'snapshot-converted-bytes', path: hidden }]);
+});
+
+test('pinned checkout checks implicit CRLF conversion and accepts canonical bytes', (t) => {
+  const { git, write, json } = fixture(t);
+  git('config', 'core.autocrlf', 'input');
+  assert.equal(json('--at', 'HEAD').mode, 'selected');
+  write('legacy.cjs', 'module.exports = 1;\r\n');
+  git('diff', '--exit-code', '--', 'legacy.cjs');
+  const result = json('--at', 'HEAD');
+  assert.equal(result.mode, 'full');
+  assert.deepEqual(result.fallback, [{ code: 'snapshot-converted-bytes', path: 'legacy.cjs' }]);
+});
+
+test('editing the active selector falls back only in the checkout running it', (t) => {
+  const { root, config, write, git, json } = fixture(t);
+  write('src/git.js', 'export const value = 1;');
+  write('app.test.js', "import './src/git.js';");
+  inventory(config, 'app.test.js', 'other.test.js');
+  git('add', '.');
+  git('commit', '-qm', 'unrelated src directory');
+  write('src/git.js', 'export const value = 2;');
+  assert.deepEqual(json('--base', 'HEAD').selectedChecks.map(({ path }) => path), ['app.test.js']);
+
+  const source = dirname(dirname(cli));
+  for (const path of ['bin', 'src', 'package.json']) cpSync(join(source, path), join(root, path), { recursive: true });
+  write('.gitignore', '/node_modules/\n');
+  symlinkSync(join(source, 'node_modules'), join(root, 'node_modules'), 'junction');
+  git('add', '.');
+  git('commit', '-qm', 'copy of active selector');
+  write('src/git.js', execFileSync('git', ['show', 'HEAD:src/git.js'], { cwd: root, encoding: 'utf8' }) + '\n// local edit\n');
+  const result = JSON.parse(execFileSync(process.execPath,
+    [join(root, 'bin/auspex.js'), '--root', root, '--base', 'HEAD', '--config', config, '--json'],
+    { encoding: 'utf8' }));
+  assert.equal(result.mode, 'full');
+  assert.deepEqual(result.fallback, [{ code: 'selector-implementation', path: 'src/git.js' }]);
+  assert.deepEqual(result.selectedChecks.map(({ path }) => path), ['app.test.js', 'other.test.js']);
+});
+
+test('uses full suite when a nested active policy file already mapped to a check changes', (t) => {
+  const { write, run, git } = fixture(t);
+  const cfg = 'config/selection.json';
+  write('app.test.js', "import cfg from './config/selection.json' with { type: 'json' }; void cfg;");
+  const checks = [{ id: 'app', path: 'app.test.js' }, { id: 'other', path: 'other.test.js' }];
+  write(cfg, JSON.stringify({ checks }));
+  git('add', '.');
+  git('commit', '-qm', 'nested inventory fixture');
+  write(cfg, JSON.stringify({ checks, policy: {} }));
+  const result = JSON.parse(run('--json', '--base', 'HEAD', '--config', cfg));
+  assert.equal(result.mode, 'full');
+  assert.deepEqual(result.fallback, [{ code: 'selector-policy', path: cfg }]);
+  assert.deepEqual(result.selectedChecks.map(({ id }) => id), ['app', 'other']);
 });
 
 test('invalid configuration and conflicting output flags fail without a plan', (t) => {

@@ -1,18 +1,24 @@
 import { execFileSync } from 'node:child_process';
-import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { fingerprint, isRepoPath } from './planner.js';
 
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const conversionAttributes = new Set(['text', 'crlf', 'eol', 'ident', 'filter', 'working-tree-encoding']);
 
-function git(root, ...args) {
+function runGit(root, args, input) {
   return execFileSync('git', ['-c', 'core.fsmonitor=false', ...args], {
     cwd: root,
     env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+    input,
     maxBuffer: 64 * 1024 * 1024,
   });
+}
+
+function git(root, ...args) {
+  return runGit(root, args);
 }
 
 function paths(output) {
@@ -54,6 +60,41 @@ function commit(root, ref) {
   return decoder.decode(git(root, 'rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`)).trim();
 }
 
+function rawBlobId(file, algorithm, buffer) {
+  const fd = openSync(file, 'r');
+  try {
+    const { size } = fstatSync(fd);
+    const hash = createHash(algorithm).update(`blob ${size}\0`);
+    let length;
+    while ((length = readSync(fd, buffer)) !== 0) hash.update(buffer.subarray(0, length));
+    return hash.digest('hex');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function verifySnapshotBytes(root, tracked, issues) {
+  if (!tracked.size) return;
+  const input = `${[...tracked.keys()].join('\0')}\0`;
+  const attributes = paths(runGit(root, ['check-attr', '--all', '--stdin', '-z'], input));
+  if (attributes.length % 3 !== 0) throw new Error('Incomplete Git attributes.');
+  const autocrlf = decoder.decode(git(root, 'config', '--default=false', '--get', 'core.autocrlf')).trim();
+  const candidates = new Set(/^(?:false|no|off|0)$/i.test(autocrlf) ? [] : tracked.keys());
+  for (let i = 0; i < attributes.length; i += 3) {
+    if (conversionAttributes.has(attributes[i + 1])) candidates.add(attributes[i]);
+  }
+  if (!candidates.size) return;
+  const algorithm = decoder.decode(git(root, 'rev-parse', '--show-object-format')).trim();
+  const buffer = Buffer.alloc(64 * 1024);
+  for (const path of candidates) {
+    const file = resolve(root, path);
+    if (!lstatSync(file, { throwIfNoEntry: false })?.isFile() || realpathSync(file) !== file ||
+        rawBlobId(file, algorithm, buffer) !== tracked.get(path)) {
+      issues.push({ code: 'snapshot-converted-bytes', path });
+    }
+  }
+}
+
 export function readChangeSet(root, { base = 'origin/main', at } = {}) {
   const refs = {
     mode: at === undefined ? 'worktree' : 'commit',
@@ -79,10 +120,14 @@ export function readChangeSet(root, { base = 'origin/main', at } = {}) {
     [refs.mergeBase] = bases;
 
     // Lowercase index tags mark assume-unchanged paths. S marks skip-worktree.
-    for (const entry of paths(git(root, 'ls-files', '-v', '-z'))) {
-      const path = entry.slice(2);
+    const tracked = new Map();
+    for (const entry of paths(git(root, 'ls-files', '-v', '--stage', '-z'))) {
+      const record = /^([a-z]) (\d{6}) ([0-9a-f]+) ([0-3])\t([\s\S]*)$/i.exec(entry);
+      if (!record) throw new Error('Unexpected index record.');
+      const [, tag, mode, oid, stage, path] = record;
       if (!isRepoPath(path)) throw new Error('Unexpected index path.');
-      if (/^[a-zS] /.test(entry)) issues.push({ code: 'incomplete-index', path });
+      if (/^[a-zS]$/.test(tag)) issues.push({ code: 'incomplete-index', path });
+      if (stage === '0' && ['100644', '100755'].includes(mode)) tracked.set(path, oid);
       files.add(path);
     }
     const untracked = paths(git(root, 'ls-files', '--others', '--exclude-standard', '-z'));
@@ -97,6 +142,7 @@ export function readChangeSet(root, { base = 'origin/main', at } = {}) {
     if (at !== undefined && (staged.length || unstaged.length || untracked.length)) {
       issues.push({ code: 'snapshot-worktree-dirty' });
     }
+    if (at !== undefined && !issues.length) verifySnapshotBytes(root, tracked, issues);
     const workspaceBytes = new Set(untracked);
     changes.push(...parseDiff(committed));
     if (at === undefined) {
