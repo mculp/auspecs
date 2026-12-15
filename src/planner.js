@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
 
 const byKey = (key) => (a, b) => a[key] < b[key] ? -1 : a[key] > b[key] ? 1 : 0;
-const reasonFields = ['code', 'path', 'from', 'detail', 'via'];
+const reasonFields = ['code', 'path', 'from', 'detail', 'via', 'checks'];
 
 export function fingerprint(value) {
   const json = JSON.stringify(value, (_key, entry) => {
@@ -149,6 +149,8 @@ export function createPlan({ changeSet, checks, providers, policy = {}, scope })
 
   const reverse = reverseEdges(edges);
   const potentialReverse = scope && reverseEdges(providers.flatMap(({ potentialEdges = [] }) => potentialEdges));
+  const readCandidates = scope && reverseEdges(providers.flatMap(({ potentialReads = [] }) => potentialReads));
+  const alwaysPaths = new Set(inventory.filter(({ always }) => always).map(({ path }) => path));
   const checksByPath = new Map();
   const selected = new Map();
   for (const check of inventory) {
@@ -177,20 +179,23 @@ export function createPlan({ changeSet, checks, providers, policy = {}, scope })
           }
         }
       }
-      if (!reached.size) fallback.push({ code: 'unmapped-change', path });
-      if (!potentialReverse) continue;
-
-      const declared = new Set(scope.impacts.get(path));
-      for (const checkPath of declared) {
-        if (!reached.has(checkPath)) fallback.push({ code: 'scope-unverified-impact', path, from: checkPath });
-      }
-      for (const start of [path, ...readRoots]) {
-        for (const [check, via] of reachChecks(start, potentialReverse, checksByPath)) {
-          if (!check.always && !declared.has(check.path)) {
-            fallback.push({ code: 'scope-undeclared-impact', path, from: check.path, via });
+      if (potentialReverse) {
+        const declared = new Set(scope.impacts.get(path));
+        for (const checkPath of declared) {
+          if (!alwaysPaths.has(checkPath) && !reached.has(checkPath)) {
+            fallback.push({ code: 'scope-unverified-impact', path, from: checkPath });
+          }
+        }
+        for (const start of new Set([path, ...readRoots, ...(readCandidates.get(path) ?? [])])) {
+          for (const [check, via] of reachChecks(start, potentialReverse, checksByPath)) {
+            if (!check.always && !declared.has(check.path)) {
+              fallback.push({ code: 'scope-undeclared-impact', path, from: check.path,
+                via: start === path ? via : [...via, path] });
+            }
           }
         }
       }
+      if (!reached.size) fallback.push({ code: 'unmapped-change', path });
     }
   }
 
@@ -209,7 +214,10 @@ export function createPlan({ changeSet, checks, providers, policy = {}, scope })
   const scopedAudit = scope && {
     version: 1,
     auditedAt: scope.auditedAt,
-    outsideScope: sortedReasons(providers.flatMap(({ outsideScope = [] }) => outsideScope)),
+    outsideScope: sortedReasons(providers.flatMap(({ outsideScope = [] }) => outsideScope).map((reason) => {
+      const matches = reachChecks(reason.from ?? reason.path, potentialReverse, checksByPath);
+      return { ...reason, checks: [...new Set(matches.map(([check]) => check.path))].sort() };
+    })),
   };
   return {
     version: 1,

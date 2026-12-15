@@ -8,7 +8,7 @@ const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const conversionAttributes = new Set(['text', 'crlf', 'eol', 'ident', 'filter', 'working-tree-encoding']);
 
 function runGit(root, args, input) {
-  return execFileSync('git', ['-c', 'core.fsmonitor=false', ...args], {
+  return execFileSync('git', ['--no-replace-objects', '-c', 'core.fsmonitor=false', ...args], {
     cwd: root,
     env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
     stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
@@ -73,7 +73,7 @@ function rawBlobId(file, algorithm, buffer) {
   }
 }
 
-function verifySnapshotBytes(root, tracked, issues) {
+function verifyCheckoutBytes(root, tracked, issues, code, changedBytes = new Set()) {
   if (!tracked.size) return;
   const input = `${[...tracked.keys()].join('\0')}\0`;
   const attributes = paths(runGit(root, ['check-attr', '--all', '--stdin', '-z'], input));
@@ -87,15 +87,36 @@ function verifySnapshotBytes(root, tracked, issues) {
   const algorithm = decoder.decode(git(root, 'rev-parse', '--show-object-format')).trim();
   const buffer = Buffer.alloc(64 * 1024);
   for (const path of candidates) {
+    if (changedBytes.has(path)) continue;
     const file = resolve(root, path);
     if (!lstatSync(file, { throwIfNoEntry: false })?.isFile() || realpathSync(file) !== file ||
         rawBlobId(file, algorithm, buffer) !== tracked.get(path)) {
-      issues.push({ code: 'snapshot-converted-bytes', path });
+      issues.push({ code, path });
     }
   }
 }
 
-export function readChangeSet(root, { base = 'origin/main', at, auditedAt } = {}) {
+function verifyAuditConfig(root, { auditedAt, head, configPath, tracked, changes, auditChanges, issues }) {
+  if (!configPath || changes.some(({ path, from }) => path === configPath || from === configPath)) return;
+  const history = decoder.decode(git(root, 'log', '--full-history', '-m',
+    '--no-patch', '--no-notes', '--no-show-signature', '--format=%H %P',
+    `${auditedAt}..${head}`, '--', `:(literal)${configPath}`)).trim();
+  const [entry, ...others] = history ? history.split('\n') : [];
+  const parents = entry?.split(' ').slice(1) ?? [];
+  const index = auditChanges.findIndex(({ path }) => path === configPath);
+  const recorded = auditChanges[index];
+  if (tracked.has(configPath) && !history && !recorded) return;
+  // A path-limited full history checks each merge against its parents and
+  // retains intervening edits even if the final tree restores the same bytes.
+  if (tracked.has(configPath) && parents.length === 1 && parents[0] === auditedAt && !others.length &&
+      recorded?.status === 'A' && !recorded.special && !recorded.from) {
+    auditChanges.splice(index, 1);
+    return;
+  }
+  issues.push({ code: 'scope-audit-drift', path: configPath, detail: auditedAt });
+}
+
+export function readChangeSet(root, { base = 'origin/main', at, auditedAt, configPath } = {}) {
   const refs = {
     mode: at === undefined ? 'worktree' : 'commit',
     baseRef: base,
@@ -143,7 +164,7 @@ export function readChangeSet(root, { base = 'origin/main', at, auditedAt } = {}
     if (at !== undefined && (staged.length || unstaged.length || untracked.length)) {
       issues.push({ code: 'snapshot-worktree-dirty' });
     }
-    if (at !== undefined && !issues.length) verifySnapshotBytes(root, tracked, issues);
+    if (at !== undefined && !issues.length) verifyCheckoutBytes(root, tracked, issues, 'snapshot-converted-bytes');
     const workspaceBytes = new Set(untracked);
     changes.push(...parseDiff(committed));
     const workspaceChanges = [];
@@ -154,6 +175,9 @@ export function readChangeSet(root, { base = 'origin/main', at, auditedAt } = {}
       for (const path of untracked) workspaceChanges.push({ status: '?', path });
     }
     changes.push(...workspaceChanges);
+    if (at === undefined && auditedAt !== undefined && !issues.length) {
+      verifyCheckoutBytes(root, tracked, issues, 'worktree-converted-bytes', workspaceBytes);
+    }
 
     let auditDiff;
     if (auditedAt !== undefined) {
@@ -162,6 +186,7 @@ export function readChangeSet(root, { base = 'origin/main', at, auditedAt } = {}
         git(root, 'merge-base', '--is-ancestor', auditedAt, refs.head);
         auditDiff = diff(root, auditedAt, refs.head);
         auditChanges.push(...parseDiff(auditDiff), ...workspaceChanges);
+        verifyAuditConfig(root, { auditedAt, head: refs.head, configPath, tracked, changes, auditChanges, issues });
       } catch {
         issues.push({ code: 'scope-audit-unavailable', detail: auditedAt });
       }

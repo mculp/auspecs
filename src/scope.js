@@ -14,7 +14,7 @@ const runtimeNames = new Set(['Bun', 'Deno', 'Function', 'WebAssembly', 'WebSock
 function scopePath(path) {
   // These paths can be passed literally to the Node test runner on any platform.
   return isRepoPath(path) && !path.startsWith('-') &&
-    !/[:*?{}\[\]\\\x00-\x1f\x7f]|(?:^|\/)(?:\.git|node_modules)(?:\/|$)/i.test(path);
+    !/[:*?{}\[\]\\\x00-\x1f\x7f]|[!+@]\(|(?:^|\/)(?:\.git|node_modules)(?:\/|$)/i.test(path);
 }
 
 function hasKeys(object, keys) {
@@ -75,11 +75,13 @@ function readTarget(node, root, file) {
 
 // Scope v1 verifies ordinary ESM and literal repository reads. Other I/O
 // and loader behavior still have their full-suite route.
-function auditRuntime(ast, file, root, files, readRules, issues) {
+function auditRuntime(ast, file, root, files) {
+  const reads = [];
+  const issues = [];
   const fail = (detail) => issues.push({ code: 'scope-unverified-runtime', path: file, detail });
   if (ast.sourceType !== 'module') {
     fail('CommonJS');
-    return;
+    return { reads, issues };
   }
   const readBindings = new Set();
   for (const node of ast.body) {
@@ -129,15 +131,17 @@ function auditRuntime(ast, file, root, files, readRules, issues) {
         ? readTarget(call.arguments[0], root, file) : null;
       if (!target) {
         fail(node.name);
-      } else if (!verifiedFile(root, target, files) || !readRules.some(({ glob, readers }) =>
-        readers.includes(file) && posix.matchesGlob(target, glob))) {
+      } else if (!verifiedFile(root, target, files)) {
         issues.push({ code: 'scope-unverified-read', path: target, from: file });
+      } else {
+        reads.push(target);
       }
     },
   });
+  return { reads, issues };
 }
 
-export async function scopedImportGraph({ root, scope, changeSet, policy, configPath }) {
+export async function scopedImportGraph({ root, scope, changeSet, policy }) {
   const { impacts, inventory, mappedChecks, version } = scope;
   const { files, changes, auditChanges } = changeSet;
   const issues = [];
@@ -146,9 +150,6 @@ export async function scopedImportGraph({ root, scope, changeSet, policy, config
     if (!impacts.has(path)) issues.push({ code: 'scope-unknown-path', path });
   }
   for (const { path, from, special, status } of auditChanges) {
-    // The audit can precede the commit that introduces the contract itself.
-    // A policy change in the requested diff still triggers full-suite fallback.
-    if (path === configPath && !from && !special && ['A', 'M', '?'].includes(status)) continue;
     if (special || from || !['A', 'M', '?'].includes(status) || !touched.has(path)) {
       issues.push({ code: 'scope-audit-drift', path, from, detail: scope.auditedAt });
     }
@@ -165,15 +166,31 @@ export async function scopedImportGraph({ root, scope, changeSet, policy, config
   }
   const graph = await nodeImportGraph({
     root, checks: mappedChecks, files,
-    sourceAudit: (ast, file) => auditRuntime(ast, file, root, files, readRules, issues),
+    sourceAudit(ast, file) {
+      const runtime = auditRuntime(ast, file, root, files);
+      issues.push(...runtime.issues);
+      for (const path of runtime.reads) {
+        if (!readRules.some(({ glob, readers }) => readers.includes(file) && posix.matchesGlob(path, glob))) {
+          issues.push({ code: 'scope-unverified-read', path, from: file });
+        }
+      }
+    },
   });
   issues.push(...graph.issues);
   const potentialEdges = [];
+  const potentialReads = [];
   const outsideScope = [];
   if (touched.size && !issues.length) {
     // The full inventory can disprove an audit by revealing an extra reader.
     // Only the scoped graph and the declared reads can prove an impact.
-    const inventoryGraph = await nodeImportGraph({ root, checks: inventory, files });
+    const inventoryGraph = await nodeImportGraph({
+      root, checks: inventory, files,
+      sourceAudit(ast, file) {
+        const runtime = auditRuntime(ast, file, root, files);
+        potentialReads.push(...runtime.reads.filter((path) => touched.has(path)).map((path) => [file, path]));
+        outsideScope.push(...runtime.issues);
+      },
+    });
     potentialEdges.push(...inventoryGraph.edges);
     const boundaries = new Set(['resolution-failure', 'opaque-external-dependency',
       'unverified-module-loader', 'computed-import']);
@@ -181,5 +198,5 @@ export async function scopedImportGraph({ root, scope, changeSet, policy, config
       (boundaries.has(issue.code) ? outsideScope : issues).push(issue);
     }
   }
-  return { version: `${version}/${graph.version}`, edges: graph.edges, issues, potentialEdges, outsideScope };
+  return { version: `${version}/${graph.version}`, edges: graph.edges, issues, potentialEdges, potentialReads, outsideScope };
 }

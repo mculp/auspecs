@@ -98,10 +98,7 @@ test('audited scope selects verified imports and reads alongside the smoke check
   assert.deepEqual(plan.selectedChecks.map(({ path, reasons }) => [path, reasons[0].code]), [
     ['app.test.js', 'import'], [reader, 'read-rule'], ['smoke.test.js', 'always-run'],
   ]);
-  const { NODE_TEST_CONTEXT, ...env } = process.env;
-  const result = spawnSync(process.execPath, ['--test', '--', ...plan.selectedChecks.map(({ path }) => `./${path}`)], {
-    cwd: root, encoding: 'utf8', env,
-  });
+  const result = runNodeTests(root, plan.selectedChecks.map(({ path }) => path));
   assert.equal(result.status, 0, result.stdout);
   assert.match(result.stdout, /# pass 3\b/);
   assert.doesNotMatch(result.stdout, /other\.test\.js/);
@@ -183,6 +180,184 @@ test('an in-repo scope config can land after the audit but forces full runs when
     [{ code: 'selector-policy', path: 'scope-config.json' }]);
   write('scope-config.json', JSON.stringify(selection, null, 2));
   assert.deepEqual(json('--config', path).fallback, [{ code: 'selector-policy', path: 'scope-config.json' }]);
+});
+
+for (const history of [
+  'preexisting', 'delayed introduction', 'edited after introduction', 'reverted edit',
+  'introduced by merge', 'reverted parallel edit',
+]) {
+  test(`audited scope falls back for config history: ${history}`, (t) => {
+    const { git, write, json, selection } = scopedFixture(t);
+    const path = 'scope-config.json';
+    const commitConfig = (contents) => {
+      write(path, contents);
+      git('add', path);
+      git('commit', '-qm', 'change scope config');
+    };
+    if (history === 'preexisting') {
+      commitConfig('{}');
+      selection.scope.auditedAt = git('rev-parse', 'HEAD');
+    }
+    if (history === 'delayed introduction') git('commit', '-qm', 'intervening commit', '--allow-empty');
+    if (history === 'introduced by merge') {
+      git('switch', '-qc', 'without-config');
+      git('commit', '-qm', 'parallel history', '--allow-empty');
+      git('switch', '-q', '-');
+    }
+    const config = JSON.stringify(selection);
+    commitConfig(config);
+    if (history === 'edited after introduction' || history === 'reverted edit') commitConfig(`${config}\n`);
+    if (history === 'reverted edit') commitConfig(config);
+    if (history === 'introduced by merge') git('merge', '--no-ff', 'without-config');
+    if (history === 'reverted parallel edit') {
+      git('switch', '-qc', 'edited-config');
+      commitConfig(`${config}\n`);
+      commitConfig(config);
+      git('switch', '-q', '-');
+      git('merge', '--no-ff', '-m', 'merge reverted edits', 'edited-config');
+    }
+    git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+    write('lib.js', 'export const x = 2;');
+    git('commit', '-qam', 'change covered source');
+    const plan = json('--config', path, '--at', 'HEAD');
+    assert.equal(plan.mode, 'full');
+    assert.deepEqual(plan.fallback, [{ code: 'scope-audit-drift', path, detail: selection.scope.auditedAt }]);
+  });
+}
+
+test('audited scope verifies Git-normalized bytes outside the requested worktree diff', (t) => {
+  const { git, write, json, selection, save } = scopedFixture(t);
+  write('.gitattributes', 'outside.txt text\n');
+  write('outside.txt', 'expected\n');
+  git('add', '.');
+  git('commit', '-qm', 'audit text fixture');
+  selection.scope.auditedAt = git('rev-parse', 'HEAD');
+  save();
+  write('lib.js', 'export const x = 2;');
+  git('commit', '-qam', 'change covered source');
+  write('outside.txt', 'expected\r\n');
+  assert.equal(git('diff', '--raw'), '');
+  const base = selection.scope.auditedAt;
+  assert.deepEqual(json('--base', base).fallback, [{ code: 'worktree-converted-bytes', path: 'outside.txt' }]);
+  assert.deepEqual(json('--base', base, '--at', 'HEAD').fallback,
+    [{ code: 'snapshot-converted-bytes', path: 'outside.txt' }]);
+});
+
+test('audited scope resolves exact commits and ancestry with Git replacements disabled', (t) => {
+  const { git, write, json, selection } = scopedFixture(t);
+  const base = selection.scope.auditedAt;
+  write('outside.txt', 'uncovered\n');
+  git('add', 'outside.txt');
+  const replacement = git('commit-tree', git('write-tree'), '-m', 'hide the uncovered file');
+  write('lib.js', 'export const x = 2;');
+  git('commit', '-qam', 'change covered and uncovered source');
+  const expected = json('--at', 'HEAD');
+  git('replace', base, replacement);
+  // The replacement has no parent, so Git would also lose the audit ancestry
+  // if it used this object while looking up the tested head.
+  git('replace', 'HEAD', replacement);
+  assert.deepEqual(json('--at', 'HEAD'), expected);
+  assert.deepEqual(expected.fallback, [{ code: 'scope-unknown-path', path: 'outside.txt' }]);
+});
+
+function runNodeTests(root, paths) {
+  const { NODE_TEST_CONTEXT, ...env } = process.env;
+  const args = paths ? ['--', ...paths.map((path) => `./${path}`)] : [];
+  return spawnSync(process.execPath, ['--test', ...args], { cwd: root, encoding: 'utf8', env });
+}
+
+test('audited scope rejects a mandatory extglob filename that Node would reinterpret', (t) => {
+  const { root, git, write, json, selection, save } = scopedFixture(t);
+  const literalPath = '@(smoke).test.js';
+  write(literalPath, 'throw new Error("literal mandatory test ran");');
+  git('add', '--', literalPath);
+  git('commit', '-qm', 'audit the literal filename');
+  selection.scope.auditedAt = git('rev-parse', 'HEAD');
+  selection.checks.push({ id: 'literal', path: literalPath, always: true });
+  save();
+  const runner = runNodeTests(root, [literalPath]);
+  if (runner.status === 0) {
+    assert.match(runner.stdout, /# Subtest: smoke\.test\.js/);
+    assert.doesNotMatch(runner.stdout, /literal mandatory test ran/);
+  } else {
+    assert.equal(runner.status, 1, runner.stderr);
+    assert.match(runner.stdout, /literal mandatory test ran/);
+  }
+  const plan = json('--base', 'HEAD');
+  assert.equal(plan.mode, 'full');
+  assert.equal(plan.fallback[0].code, 'scope-invalid');
+  assert.match(runNodeTests(root).stdout, /literal mandatory test ran/);
+});
+
+test('audited scope accepts an always-run dependent without requiring its opaque graph', (t) => {
+  const { git, write, json, selection, save } = scopedFixture(t);
+  write('smoke.test.js', "import './lib.js'; await import(['node', 'fs'].join(':'));");
+  git('commit', '-qam', 'audit the smoke import');
+  selection.scope.auditedAt = git('rev-parse', 'HEAD');
+  selection.scope.paths[0].checks.push('smoke.test.js');
+  save();
+  write('lib.js', 'export const x = 2;');
+  const plan = json('--base', 'HEAD');
+  assert.equal(plan.mode, 'selected');
+  assert.deepEqual(plan.selectedChecks.find(({ id }) => id === 'smoke').reasons, [{ code: 'always-run' }]);
+});
+
+test('audited scope detects literal readers of a covered input across the inventory', (t) => {
+  const { git, write, json, selection, save } = scopedFixture(t);
+  write('reader.js', "import { readFileSync as read } from 'node:fs'; read(new URL('./lib.js', import.meta.url));");
+  write('other.test.js', "import './reader.js';");
+  git('add', '.');
+  git('commit', '-qm', 'audit the literal reader');
+  selection.scope.auditedAt = git('rev-parse', 'HEAD');
+  save();
+  write('lib.js', 'export const x = 2;');
+  const plan = json('--base', 'HEAD');
+  assert.equal(plan.mode, 'full');
+  assert.deepEqual(plan.fallback, [{
+    code: 'scope-undeclared-impact', path: 'lib.js', from: 'other.test.js',
+    via: ['other.test.js', 'reader.js', 'lib.js'],
+  }]);
+});
+
+test('audited scope names inventory roots for unresolved runtime reads', (t) => {
+  const { git, write, json, selection, save } = scopedFixture(t);
+  write('reader.js', "import { readFileSync } from 'node:fs'; export const read = (file) => readFileSync(new URL(file, import.meta.url));");
+  write('other.test.js', "import { read } from './reader.js'; read('./lib.js');");
+  git('add', '.');
+  git('commit', '-qm', 'audit a computed reader');
+  selection.scope.auditedAt = git('rev-parse', 'HEAD');
+  save();
+  write('lib.js', 'export const x = 2;');
+  const plan = json('--base', 'HEAD');
+  assert.equal(plan.mode, 'selected');
+  assert.ok(plan.scope.outsideScope.some(({ code, path, checks }) =>
+    code === 'scope-unverified-runtime' && path === 'reader.js' && checks.includes('other.test.js')));
+});
+
+test('stock Node discovery can exceed a clean checkout’s tracked inventory', (t) => {
+  const { root, git, write, json, selection, save } = scopedFixture(t);
+  const path = 'ignored-local.test.js';
+  write('.gitignore', `/${path}\n`);
+  write('assets/value.json', '2');
+  git('commit', '-qam', 'ignore a local test');
+  selection.scope.auditedAt = git('rev-parse', 'HEAD');
+  write('lib.js', 'export const x = 2;');
+  git('commit', '-qam', 'change covered source');
+  save();
+  assert.equal(runNodeTests(root).status, 0);
+  write(path, 'throw new Error("ignored test ran under stock discovery");');
+  assert.equal(git('status', '--porcelain'), '');
+  const trackedOnly = json('--base', selection.scope.auditedAt, '--at', 'HEAD');
+  assert.equal(trackedOnly.mode, 'selected');
+  const stock = runNodeTests(root);
+  assert.equal(stock.status, 1);
+  assert.match(stock.stdout, /ignored test ran under stock discovery/);
+  assert.match(stock.stdout, /# fail 1\b/);
+  selection.checks.push({ id: 'ignored', path });
+  save();
+  const complete = json('--base', selection.scope.auditedAt, '--at', 'HEAD');
+  assert.equal(complete.mode, 'full');
+  assert.deepEqual(complete.fallback, [{ code: 'missing-check-file', path }]);
 });
 
 test('real CLI combines committed, staged, unstaged, and NUL-safe untracked changes', (t) => {

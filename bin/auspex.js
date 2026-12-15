@@ -43,12 +43,13 @@ function fileIdentity(path) {
   }
 }
 
-function describe({ code, path, from, detail, via }) {
+function describe({ code, path, from, detail, via, checks }) {
   const reason = [code.replaceAll('-', ' ')];
   if (from) reason.push(JSON.stringify(from), '→');
   if (path) reason.push(JSON.stringify(path));
   if (detail) reason.push(`(${JSON.stringify(detail)})`);
   if (via?.length > 1) reason.push(`via ${via.map((part) => JSON.stringify(part)).join(' → ')}`);
+  if (checks?.length) reason.push(`for ${checks.map((check) => JSON.stringify(check)).join(', ')}`);
   return reason.join(' ');
 }
 
@@ -105,7 +106,7 @@ async function main() {
       scopeIssue = { code: 'scope-invalid', detail: error.message };
     }
   }
-  const gitOptions = { ...values, auditedAt: scope?.auditedAt };
+  const gitOptions = { ...values, auditedAt: scope?.auditedAt, configPath: relativeGitPath(root, configTarget) };
   const changeSet = readChangeSet(root, gitOptions);
   if (scopeIssue) changeSet.issues.push(scopeIssue);
   flagChangedFiles(changeSet, root, [configPath, configTarget], 'selector-policy');
@@ -113,7 +114,7 @@ async function main() {
   const providers = [];
   if (!changeSet.issues.length) {
     providers.push(scope
-      ? await scopedImportGraph({ root, scope, changeSet, policy, configPath: relativeGitPath(root, configTarget) })
+      ? await scopedImportGraph({ root, scope, changeSet, policy })
       : await nodeImportGraph({ root, checks, files: changeSet.files }));
     const recheck = readChangeSet(root, gitOptions);
     if (recheck.issues.length || recheck.digest !== changeSet.digest ||
