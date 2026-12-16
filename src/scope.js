@@ -1,5 +1,5 @@
 import { ancestor } from 'acorn-walk';
-import { lstatSync } from 'node:fs';
+import { lstatSync, statSync } from 'node:fs';
 import { isBuiltin } from 'node:module';
 import { join, posix, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -102,9 +102,30 @@ function unresolvedReadPath(root, path) {
   return false;
 }
 
+function fileIdentity(path) {
+  try {
+    const stat = statSync(path, { bigint: true });
+    return stat.isFile() && stat.ino !== 0n ? `${stat.dev}:${stat.ino}` : null;
+  } catch {
+    return null;
+  }
+}
+
+// A literal read can reach a changed file by another name, such as a symbolic
+// or hard link. Compare the files themselves, as Node would open them.
+function readsChangedAlias(root, file, relative, changed) {
+  let target;
+  try {
+    target = fileURLToPath(new URL(relative, pathToFileURL(resolve(root, file))));
+  } catch {
+    return false;
+  }
+  return !changed.paths.has(relativeGitPath(root, target)) && changed.identities.has(fileIdentity(target));
+}
+
 // Scope v1 verifies ordinary ESM and literal repository reads. Other I/O
 // and loader behavior still have their full-suite route.
-function auditRuntime(ast, file, root, files, inspectLinks) {
+function auditRuntime(ast, file, root, files, inspectLinks, changed) {
   const reads = [];
   const issues = [];
   const linkedReads = [];
@@ -172,6 +193,10 @@ function auditRuntime(ast, file, root, files, inspectLinks) {
       if (unresolved) {
         linkedReads.push({ code: 'scope-unverified-read', path: hint, from: file });
       }
+      if (changed && relative !== null && readsChangedAlias(root, file, relative, changed)) {
+        linkedReads.push({ code: 'scope-unverified-read', from: file,
+          path: urlPath(relative, root, file) ?? undefined });
+      }
       if (!target) {
         const issue = fail(node.name);
         if (inspectLinks && relative !== null && !hint) linkedReads.push(issue);
@@ -227,10 +252,15 @@ export async function scopedImportGraph({ root, scope, changeSet, policy, inspec
   if (touched.size && !issues.length) {
     // The full inventory can disprove an audit by revealing an extra reader.
     // Only the scoped graph and the declared reads can prove an impact.
+    // CI checks every link in the checkout. Local plans need the changed files.
+    const changed = inspectLinks ? undefined : {
+      paths: touched,
+      identities: new Set([...touched].map((path) => fileIdentity(resolve(root, path))).filter(Boolean)),
+    };
     const inventoryGraph = await nodeImportGraph({
       root, checks: inventory, files,
       sourceAudit(ast, file) {
-        const runtime = auditRuntime(ast, file, root, files, inspectLinks);
+        const runtime = auditRuntime(ast, file, root, files, inspectLinks, changed);
         potentialReads.push(...runtime.reads.filter((path) => touched.has(path)).map((path) => [file, path]));
         outsideScope.push(...runtime.issues);
         issues.push(...runtime.linkedReads);

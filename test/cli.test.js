@@ -1218,6 +1218,64 @@ test('audited scope detects literal readers of a covered input across the invent
   }]);
 });
 
+for (const [source, request, kind] of [
+  ['external', './data/link', 'symbolic'],
+  ['committed', './data/link', 'symbolic'],
+  ['external', './data/%6Cink?raw', 'symbolic'],
+  ['committed', './data/link', 'hard'],
+]) {
+  test(`local scope with ${source} config includes a failing ${kind} link reader of ${request}`, (t) => {
+    const reader = 'linked-reader.test.js';
+    const { root, config, git, write, json, selection, save } = scopedFixture(t);
+    mkdirSync(join(root, 'data'));
+    if (kind === 'symbolic') symlinkSync('../lib.js', join(root, 'data/link'));
+    else {
+      write('.gitignore', '/data/link\n');
+      linkSync(join(root, 'lib.js'), join(root, 'data/link'));
+    }
+    write(reader, "import assert from 'node:assert/strict';\nimport { readFileSync } from 'node:fs';\n" +
+      `assert.match(readFileSync(new URL('${request}', import.meta.url), 'utf8'), /x = 1;/);\n`);
+    git('add', '.');
+    git('commit', '-qm', 'audit a linked reader');
+    selection.checks.push({ id: 'linked-reader', path: reader });
+    selection.scope.auditedAt = git('rev-parse', 'HEAD');
+    save();
+    let args = [];
+    if (source === 'committed') {
+      write('scope-config.json', readFileSync(config));
+      git('add', 'scope-config.json');
+      git('commit', '-qm', 'introduce the contract');
+      args = ['--config', join(root, 'scope-config.json')];
+    }
+    const base = git('rev-parse', 'HEAD');
+    write('lib.js', 'export const x = 2;\n');
+    git('commit', '-qam', 'change the linked source');
+
+    const plan = json(...args, '--base', base, '--at', 'HEAD');
+    assert.equal(plan.mode, 'full');
+    assert.equal(plan.selectedChecks.length, plan.totalChecks);
+    assert.deepEqual(plan.fallback, [{ code: 'scope-unverified-read', path: 'data/link', from: reader }]);
+    const stock = runNodeTests(root, plan.selectedChecks.map(({ path }) => path));
+    assert.equal(stock.status, 1, stock.stdout);
+    assert.match(stock.stdout, /^not ok \d+ - linked-reader\.test\.js$/m);
+  });
+}
+
+test('local scope still selects when a linked read reaches an unchanged file', (t) => {
+  const { root, git, write, json, selection, save } = scopedFixture(t);
+  symlinkSync('assets/value.json', join(root, 'value-link'));
+  write('other.test.js', "import { readFileSync } from 'node:fs';\n" +
+    "readFileSync(new URL('./value-link', import.meta.url));\n");
+  git('add', '.');
+  git('commit', '-qm', 'audit an unrelated link');
+  selection.scope.auditedAt = git('rev-parse', 'HEAD');
+  save();
+  write('lib.js', 'export const x = 2;');
+  const plan = json('--base', 'HEAD');
+  assert.equal(plan.mode, 'selected', JSON.stringify(plan.fallback));
+  assert.deepEqual(plan.selectedChecks.map(({ id }) => id), ['app', 'smoke']);
+});
+
 test('audited scope names inventory roots for unresolved runtime reads', (t) => {
   const { git, write, json, selection, save } = scopedFixture(t);
   write('reader.js', "import { readFileSync } from 'node:fs'; export const read = (file) => readFileSync(new URL(file, import.meta.url));");
