@@ -28,6 +28,15 @@ function paths(output) {
   return value.slice(0, -1).split('\0');
 }
 
+function* indexEntries(root, ...pathspecs) {
+  for (const entry of paths(git(root, 'ls-files', '-v', '--stage', '-z', '--', ...pathspecs))) {
+    const record = /^([a-z]) (\d{6}) ([0-9a-f]+) ([0-3])\t([\s\S]*)$/i.exec(entry);
+    if (!record) throw new Error('Unexpected index record.');
+    if (!isRepoPath(record[5])) throw new Error('Unexpected index path.');
+    yield record.slice(1);
+  }
+}
+
 function parseDiff(output) {
   const fields = paths(output);
   const changes = [];
@@ -58,6 +67,22 @@ function diff(root, ...range) {
 
 function commit(root, ref) {
   return decoder.decode(git(root, 'rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`)).trim();
+}
+
+export function verifiedSubmodule(parent, path) {
+  if (!isRepoPath(path)) return false;
+  const root = resolve(parent, path);
+  try {
+    const marker = lstatSync(resolve(root, '.git'));
+    if (!marker.isFile() && !marker.isDirectory()) return false;
+    for (const [tag, mode, oid, stage, trackedPath] of indexEntries(parent, `:(literal)${path}`)) {
+      if (trackedPath !== path || mode !== '160000' || stage !== '0' || /^[a-zS]$/.test(tag)) continue;
+      return repositoryRoot(root) === root && commit(root, 'HEAD') === oid;
+    }
+  } catch {
+    // An unreadable marker, index or Git checkout cannot be excluded.
+  }
+  return false;
 }
 
 function rawBlobId(file, algorithm, buffer) {
@@ -161,11 +186,7 @@ export function readChangeSet(root, {
 
     // Lowercase index tags mark assume-unchanged paths. S marks skip-worktree.
     const tracked = new Map();
-    for (const entry of paths(git(root, 'ls-files', '-v', '--stage', '-z'))) {
-      const record = /^([a-z]) (\d{6}) ([0-9a-f]+) ([0-3])\t([\s\S]*)$/i.exec(entry);
-      if (!record) throw new Error('Unexpected index record.');
-      const [, tag, mode, oid, stage, path] = record;
-      if (!isRepoPath(path)) throw new Error('Unexpected index path.');
+    for (const [tag, mode, oid, stage, path] of indexEntries(root)) {
       if (/^[a-zS]$/.test(tag)) issues.push({ code: 'incomplete-index', path });
       if (stage === '0' && ['100644', '100755'].includes(mode)) tracked.set(path, oid);
       // Git can materialize a symlink as a file containing the link target.

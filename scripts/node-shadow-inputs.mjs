@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { isAbsolute, parse, relative as relativePath, resolve, sep } from 'node:path';
-import { readChangeSet } from '../src/git.js';
+import { readChangeSet, verifiedSubmodule } from '../src/git.js';
 import { relativeGitPath } from '../src/repo-path.js';
 
 export function stockSettings(root, env, execArgv) {
@@ -93,7 +93,7 @@ export function snapshot(root, configPath, at) {
   };
   let ignoredCount = 0;
 
-  function walk(path) {
+  function walk(path, repository) {
     const actual = resolve(root, path);
     if (path && !relativeGitPath(root, actual)) {
       issues.push({ code: 'unverified-input-path', path });
@@ -103,11 +103,15 @@ export function snapshot(root, configPath, at) {
     const stat = lstatSync(actual, { bigint: true });
     recordMetadata(path, stat);
     if (stat.isDirectory()) {
-      const names = readdirSync(actual).filter((name) => path || name !== '.git').sort();
+      const entries = readdirSync(actual);
+      if (path && entries.includes('.git') && verifiedSubmodule(repository, relativeGitPath(repository, actual))) {
+        repository = actual;
+      }
+      const names = entries.filter((name) => actual !== repository || name !== '.git').sort();
       const children = names.map((name) => path ? `${path}/${name}` : name);
       inventory.set(path, { kind: 'directory', children });
       contents.update(JSON.stringify([path, 'directory', String(stat.mode), names]));
-      for (const child of children) walk(child);
+      for (const child of children) walk(child, repository);
     } else if (stat.isSymbolicLink()) {
       const target = readlinkSync(actual);
       inventory.set(path, { kind: 'link', target });
@@ -127,7 +131,7 @@ export function snapshot(root, configPath, at) {
   }
 
   try {
-    walk('');
+    walk('', resolve(root));
     const targets = new Map();
     for (const [path, entry] of inventory) {
       if (entry.kind !== 'link') continue;

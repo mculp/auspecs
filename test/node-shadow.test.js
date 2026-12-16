@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, posix, win32 } from 'node:path';
 import test from 'node:test';
@@ -444,6 +444,94 @@ after(() => { throw new Error('ordinary cleanup failure'); });
 function linkDirectory(target, destination) {
   symlinkSync(target, destination, process.platform === 'win32' ? 'junction' : 'dir');
 }
+
+function addSubmodule({ dir, git }) {
+  const source = join(dir, 'source');
+  mkdirSync(source);
+  git('-C', source, 'init', '-q');
+  writeFileSync(join(source, 'entry.js'), 'export const answer = 42;\n');
+  writeFileSync(join(source, '.gitignore'), '/local.txt\n/nested/\n');
+  git('-C', source, 'add', '.');
+  git('-C', source, '-c', 'user.name=Auspex Tests', '-c', 'user.email=auspex@example.invalid',
+    '-c', 'commit.gpgsign=false', 'commit', '-qm', 'submodule working files');
+  git('-c', 'protocol.file.allow=always', 'submodule', 'add', '--', source, 'vendor/shared');
+  git('commit', '-qam', 'pin submodule');
+}
+
+test('initialized submodule working files verify stock and reveal ignored input drift', { skip: !node22 }, (t) => {
+  const parent = fixture(t);
+  const { write, git, run } = parent;
+  addSubmodule(parent);
+  write('always.test.js', `import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { answer } from './vendor/shared/entry.js';
+test('local submodule input', () => {
+  assert.equal(answer, 42);
+  const file = 'vendor/shared/local.txt';
+  const value = readFileSync(file, 'utf8');
+  assert.ok(['ready', 'change'].includes(value));
+  if (value === 'change') writeFileSync(file, 'changed');
+});`);
+  git('commit', '-qam', 'read the submodule working files');
+  const at = git('rev-parse', 'HEAD');
+  write('vendor/shared/local.txt', 'ready');
+  assert.equal(git('status', '--porcelain', '--ignore-submodules=none'), '');
+
+  const clean = run('--at', at, '--retries', '0');
+  assert.equal(clean.exit, 0, JSON.stringify(clean.result.checkout.issues));
+  assert.deepEqual(clean.result.authority, { exit: 0, verified: true });
+  assert.equal(clean.result.shadow[0].verified, true);
+  assert.equal(clean.result.full[0].tests.find(({ file }) => file === 'always.test.js').status, 'pass');
+
+  write('vendor/shared/local.txt', 'change');
+  const changed = run('--at', at, '--retries', '0');
+  assert.equal(changed.exit, 2);
+  assert.deepEqual(changed.result.authority, { exit: 0, verified: false });
+  assert.deepEqual(changed.result.shadow, []);
+  assert.equal(changed.result.inputIssues[0].stage, 'after-full-1');
+  assert.ok(changed.result.inputIssues[0].issues.some(({ code }) => code === 'checkout-inputs-changed'));
+  assert.equal(git('status', '--porcelain', '--ignore-submodules=none'), '');
+});
+
+test('stock rejects unverified submodule markers and links to excluded metadata', { skip: !node22 }, (t) => {
+  const parent = fixture(t);
+  const { dir, root, write, git, run } = parent;
+  addSubmodule(parent);
+  function rejects(code, path) {
+    const { exit, result } = run('--retries', '0');
+    assert.equal(exit, 2);
+    assert.deepEqual(result.authority, { exit: null, verified: false });
+    assert.deepEqual(result.full, []);
+    assert.ok(result.checkout.issues.some((issue) => issue.code === code && issue.path === path),
+      JSON.stringify(result.checkout.issues));
+  }
+
+  write('vendor/shared/nested/.git', 'arbitrary nested marker');
+  rejects('unverified-input-path', 'vendor/shared/nested/.git');
+  rmSync(join(root, 'vendor/shared/nested'), { recursive: true });
+
+  const marker = join(root, 'vendor/shared/.git');
+  const markerContents = readFileSync(marker);
+  write('vendor/shared/.git', 'invalid gitfile');
+  rejects('unverified-input-path', 'vendor/shared/.git');
+  rmSync(marker);
+  const replacement = join(dir, 'gitfile');
+  writeFileSync(replacement, markerContents);
+  symlinkSync(replacement, marker, 'file');
+  rejects('unverified-input-path', 'vendor/shared/.git');
+  rmSync(marker);
+  writeFileSync(marker, markerContents);
+
+  const localLink = join(root, 'vendor/shared/local.txt');
+  symlinkSync('.git', localLink, 'file');
+  rejects('unverified-input-link', 'vendor/shared/local.txt');
+  rmSync(localLink);
+
+  git('-C', 'vendor/shared', '-c', 'user.name=Auspex Tests', '-c', 'user.email=auspex@example.invalid',
+    '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-qm', 'different submodule revision');
+  rejects('unverified-input-path', 'vendor/shared/.git');
+});
 
 test('ignored local workspace links are verified with complete tracked and ignored descendants', { skip: !node22 }, (t) => {
   const { root, git, write, run } = fixture(t);
