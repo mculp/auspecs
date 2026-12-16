@@ -47,6 +47,10 @@ function parseDiff(output) {
   return changes;
 }
 
+export function ignoredPaths(root) {
+  return paths(git(root, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard'));
+}
+
 export function repositoryRoot(start) {
   return realpathSync(decoder.decode(git(start, 'rev-parse', '--show-toplevel')).replace(/\n$/, ''));
 }
@@ -127,7 +131,7 @@ function verifyAuditConfig(root, { auditedAt, head, configPath, tracked, changes
   issues.push({ code: 'scope-audit-drift', path: configPath, detail: auditedAt });
 }
 
-export function readChangeSet(root, { base = 'origin/main', at, auditedAt, configPath } = {}) {
+export function readChangeSet(root, { base = 'origin/main', at, auditedAt, configPath, verifyWorktree = false } = {}) {
   const refs = {
     mode: at === undefined ? 'worktree' : 'commit',
     baseRef: base,
@@ -142,7 +146,8 @@ export function readChangeSet(root, { base = 'origin/main', at, auditedAt, confi
   let digest = null;
   const auditChanges = [];
   const scopedWorktree = at === undefined && auditedAt !== undefined;
-  const verifyCheckout = at !== undefined || scopedWorktree;
+  const verifyWorkspaceBytes = at === undefined && (scopedWorktree || verifyWorktree);
+  const verifyCheckout = at !== undefined || verifyWorkspaceBytes;
   try {
     const checkedOut = commit(root, 'HEAD');
     refs.head = at === undefined ? checkedOut : commit(root, at);
@@ -195,7 +200,7 @@ export function readChangeSet(root, { base = 'origin/main', at, auditedAt, confi
     }
     changes.push(...workspaceChanges);
     const changedPaths = new Set(changes.map(({ path }) => path));
-    if (scopedWorktree) {
+    if (verifyWorkspaceBytes) {
       // The runner sees the checkout even when Git recorded normalized bytes
       // in the index or commit. Hash requested files before trusting them.
       for (const path of changedPaths) workspaceBytes.add(path);

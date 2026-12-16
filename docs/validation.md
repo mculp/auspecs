@@ -4,7 +4,7 @@ Shadow mode keeps the full suite authoritative while recording what the planner 
 
 ## Local Node shadow run
 
-Use Node 22 in an isolated checkout with the same dependencies for both runs. Keep patches, ignored inputs, and results outside the checkout. Use an explicit base and add `--at SHA` for a clean, pinned target.
+Use Node 22 in an isolated checkout with the same dependencies for both runs. Keep patches and results outside the checkout. Use an explicit base and add `--at SHA` for a clean, pinned target.
 
 ```sh
 npm ci
@@ -12,13 +12,15 @@ node scripts/node-shadow.mjs --root /path/to/checkout --base BASE_SHA \
   --config auspex.json --timeout-ms 240000 > /path/to/results/case.json
 ```
 
-The command saves the actual plan, observed stock inventory, argv, exit codes, test outcomes, and wall times. It runs stock discovery first and uses separate file arguments only for a verified subset. A fallback runs stock Node again and does not count toward selective recall. The first full run controls the exit code. Exit `2` means the full result could not be verified.
+Stock authority covers direct `node --test` with default discovery and the shadow reporter. The package must declare `test: "node --test"` without test lifecycle hooks. Startup flags and Node environment overrides such as `NODE_OPTIONS` are unsupported. The command records the effective argv, working directory, and Node version. It refuses unsupported settings with exit `2` before running tests.
 
-Use `mode`, `comparison.comparable`, and the two runs' `verified` flags when counting completed pairs. Test IDs contain the stock entry file, definition location, nested names, and occurrence. An outcome missing from one side appears with a `null` status. The command repeats each verified failing run once by default. A fail/pass change in the same mode is a flake. A failure outside the plan stays unverified until repeated in the full suite. Use `--retries 0` to keep only the first runs.
+Stock discovery runs first. A verified subset uses separate file arguments. A fallback runs stock Node again. Checkout and ignored input fingerprints are checked around each attempt. If those inputs change, comparison stops. Test inputs outside the checkout, including services, must be controlled by the operator. The first verified full run controls the exit code. Exit `2` means full authority is unverified.
+
+Test IDs include the entry file and the definition and occurrence of each ancestor. `fileResults` records the process outcome of each entry file. Siblings with the same definition make identities ambiguous. Use `mode`, `comparison.comparable`, and both runs' `verified` flags for selective recall. The command repeats each verified failing run once by default. A fail/pass change in the same mode is a flake. A failure outside the plan stays unverified until repeated in the full suite. Use `--retries 0` to keep only the first runs.
 
 Pass `--evidence FILE` with a JSON array of records containing the exact failure `id`, a `category` from `static-graph`, `runtime-read`, `policy-config`, or `diff-range`, and a `detail` describing the evidence. The report retains uncategorized failures and evidence that did not match a failure. Review skip and todo outcomes separately.
 
-For a batch, save a pinned base, a manifest of patches, and one result per change. Resume from the first missing result and use the recorded host load when interpreting wall times. These runs cover Node. Browser and tool checks have their own results.
+For a batch, save a pinned base, a manifest of patches, and one result per change. Resume from the first missing or unverified result. Reuse verified results only when the collector, pins, and inputs match. Read host load alongside local wall times. Browser and tool checks have their own results.
 
 ## Gates
 

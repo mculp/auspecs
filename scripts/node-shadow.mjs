@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 import { execFileSync, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { availableParallelism, loadavg } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { repositoryRoot } from '../src/git.js';
 import { isRepoPath } from '../src/planner.js';
+import { snapshot, stockSettings } from './node-shadow-inputs.mjs';
 import { compareRuns, readResults } from './node-shadow-results.mjs';
 
 const planner = fileURLToPath(new URL('../bin/auspex.js', import.meta.url));
@@ -31,7 +31,8 @@ function node(args, cwd, env, timeout) {
     const stdout = [];
     const stderr = [];
     function stop(reason) {
-      interrupted ??= reason;
+      if (interrupted) return;
+      interrupted = reason;
       try {
         if (detached && child.pid) process.kill(-child.pid, 'SIGKILL');
         else child.kill('SIGKILL');
@@ -67,24 +68,6 @@ function commit(root, ref) {
   catch { return null; }
 }
 
-function snapshot(root, configPath) {
-  const head = commit(root, 'HEAD');
-  const index = git(root, 'diff', '--cached', '--binary', '--no-ext-diff', '--no-textconv', 'HEAD', '--');
-  const dirty = git(root, 'diff', '--binary', '--no-ext-diff', '--no-textconv', 'HEAD', '--');
-  const changed = git(root, 'diff', '--name-only', '-z', 'HEAD', '--');
-  const untracked = git(root, 'ls-files', '-z', '--others', '--exclude-standard');
-  const hash = createHash('sha256');
-  hash.update(JSON.stringify([head, index, dirty, untracked]));
-  for (const path of [...new Set([...(changed + untracked).split('\0').filter(Boolean), configPath])]) {
-    const file = resolve(root, path);
-    const stat = lstatSync(file, { throwIfNoEntry: false });
-    hash.update(JSON.stringify([path, stat?.mode, stat?.size]));
-    if (stat?.isFile()) hash.update(readFileSync(file));
-    if (stat?.isSymbolicLink()) hash.update(readlinkSync(file));
-  }
-  return { head, clean: !index && !dirty && !untracked, digest: hash.digest('hex') };
-}
-
 function parseJSON(string) {
   try { return JSON.parse(string); } catch { return null; }
 }
@@ -105,7 +88,7 @@ function select(root, plan, config, inventory, before, base, at, full) {
   if (inventory.length !== full.files.length || gap(inventory, full.files).missing.length || !inventory.every(safePath)) {
     return 'stock-inventory-mismatch';
   }
-  if (!base || (at && (!before.clean || at !== before.head)) || plan.refs?.head !== before.head ||
+  if (!base || plan.refs?.head !== before.head ||
       plan.refs?.base !== base || plan.refs?.mode !== (at ? 'commit' : 'worktree')) return 'range-unverified';
   if (plan.version !== 1 || plan.mode !== 'selected' || plan.totalChecks !== inventory.length ||
       !Array.isArray(plan.fallback) || plan.fallback.length || !Array.isArray(plan.selectedChecks)) return 'invalid-plan';
@@ -137,28 +120,55 @@ async function main() {
   if (process.versions.node.split('.')[0] !== '22') throw new Error('The shadow reporter requires Node 22.');
   const root = repositoryRoot(resolve(values.root));
   const configPath = resolve(root, values.config);
-  const configDigest = () => {
-    try { return createHash('sha256').update(readFileSync(configPath)).digest('hex'); } catch { return null; }
-  };
-  const configBefore = configDigest();
-  const base = commit(root, values.base);
-  let before;
-  try { before = snapshot(root, configPath); }
-  catch (error) { before = { head: commit(root, 'HEAD'), clean: false, error: error.message }; }
   const evidence = values.evidence ? JSON.parse(readFileSync(values.evidence, 'utf8')) : [];
   if (!Array.isArray(evidence)) throw new Error('Evidence must be an array.');
-  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^NODE_/i.test(name) || name === 'NODE_ENV'));
+  const env = { ...process.env };
   const nodeArgs = ['--test', '--test-reporter', reporter];
+  const stock = stockSettings(root, env, process.execArgv);
+  const result = {
+    version: 2, collector: 'node-shadow-v2', root, checkout: null, base: null,
+    requestedBase: values.base, at: values.at ?? null, node: process.version,
+    stock: { ...stock, argv: [process.execPath, ...nodeArgs] }, cpuCount: availableParallelism(),
+    timeoutMs: timeout, retries, planning: null, inventory: null, inputIssues: [],
+    mode: 'unverified', fallback: null, full: [], shadow: [], comparison: compareRuns([], [], null, evidence, false),
+    authority: { exit: null, verified: false },
+  };
+  function report() {
+    console.log(JSON.stringify(result));
+    process.exitCode = result.authority.verified ? result.authority.exit : 2;
+  }
+  if (stock.issues.length) {
+    result.fallback = 'unsupported-stock-invocation';
+    return report();
+  }
+  const base = commit(root, values.base);
+  const before = snapshot(root, configPath, values.at);
+  result.base = base;
+  result.checkout = before;
+  if (before.issues.length) {
+    result.fallback = 'unverified-checkout-inputs';
+    return report();
+  }
   const args = [planner, '--root', root, '--config', configPath, '--base', base ?? values.base, '--json'];
   if (values.at) args.push('--at', values.at);
   const { stdout, ...planning } = await node(args, root, env, timeout);
   const plan = planning.exit === 0 ? parseJSON(stdout) : null;
+  result.planning = { ...planning, plan, ...(plan ? {} : { stdout }) };
   let config;
   try { config = parseJSON(readFileSync(configPath, 'utf8')); } catch { config = null; }
   const inventory = Array.isArray(config?.checks) && config.checks.every((entry) => typeof entry?.path === 'string')
     ? config.checks.map(({ path }) => path).sort() : [];
 
-  async function run(paths, expectedFiles) {
+  function checkInputs(stage) {
+    const observed = snapshot(root, configPath, values.at);
+    const issues = observed.issues.slice();
+    if (observed.digest !== before.digest) issues.push({ code: 'checkout-inputs-changed' });
+    if (issues.length) result.inputIssues.push({ stage, issues, observed });
+    return issues.length === 0;
+  }
+
+  async function run(stage, paths, expectedFiles) {
+    if (!checkInputs(`before-${stage}`)) return null;
     const { stdout: events, ...execution } = await node(paths.length
       ? [...nodeArgs, '--', ...paths.map((path) => `./${path}`)] : nodeArgs, root, env, timeout);
     const results = readResults(root, events);
@@ -167,39 +177,43 @@ async function main() {
     if (execution.interrupted || ![0, 1].includes(execution.exit) ||
         results.summary?.success !== (execution.exit === 0)) results.issues.push('runner-exit-unverified');
     if (results.summary?.counts.cancelled) results.issues.push('cancelled-tests');
-    try {
-      if (snapshot(root, configPath).digest !== before.digest) results.issues.push('checkout-changed');
-    } catch (error) {
-      results.issues.push(`checkout-verification-failed: ${error.message}`);
-    }
-    if (configDigest() !== configBefore) results.issues.push('config-changed');
+    if (!checkInputs(`after-${stage}`)) results.issues.push('checkout-inputs-unverified');
     return { ...execution, ...results, verified: results.issues.length === 0, missingFiles: missing, extraFiles: extra };
   }
 
-  const full = [await run([], null)];
+  const { full, shadow } = result;
+  const stockRun = await run('full-1', [], null);
+  if (!stockRun) {
+    result.fallback = 'unverified-checkout-inputs';
+    return report();
+  }
+  full.push(stockRun);
   let fallback;
   try { fallback = select(root, plan, config, inventory, before, base, values.at, full[0]); }
   catch { fallback = 'selection-verification-failed'; }
   const paths = fallback ? [] : plan.selectedChecks.map(({ path }) => path);
-  const shadow = [await run(paths, fallback ? full[0].files : paths)];
+  const shadowFiles = fallback ? stockRun.files : paths;
+  const shadowRun = await run('shadow-1', paths, shadowFiles);
+  if (shadowRun) shadow.push(shadowRun);
   for (let attempt = 0; attempt < retries; attempt++) {
-    if (full[0].exit === 1 && full[0].verified) full.push(await run([], full[0].files));
-    if (shadow[0].exit === 1 && shadow[0].verified) shadow.push(await run(paths, fallback ? full[0].files : paths));
+    if (result.inputIssues.length) break;
+    if (stockRun.exit === 1 && stockRun.verified) {
+      const retry = await run(`full-${attempt + 2}`, [], stockRun.files);
+      if (retry) full.push(retry);
+    }
+    if (result.inputIssues.length) break;
+    if (shadowRun?.exit === 1 && shadowRun.verified) {
+      const retry = await run(`shadow-${attempt + 2}`, paths, shadowFiles);
+      if (retry) shadow.push(retry);
+    }
   }
   const planned = Array.isArray(plan?.selectedChecks) ? new Set(plan.selectedChecks.map((entry) => entry?.path)) : null;
-  const comparison = compareRuns(full, shadow, planned, evidence, !fallback);
-  const authority = { exit: full[0].exit, verified: full[0].verified && (!values.at ||
-    (before.clean && before.head === values.at)) };
-  const result = {
-    version: 1, root, checkout: before, base, requestedBase: values.base, at: values.at ?? null,
-    node: process.version, nodeEnv: env.NODE_ENV ?? null, cpuCount: availableParallelism(), timeoutMs: timeout,
-    retries, planning: { ...planning, plan, ...(plan ? {} : { stdout }) },
-    inventory: { configured: inventory, stock: full[0].files, ...gap(inventory, full[0].files) },
-    mode: fallback ? 'full-fallback' : 'subset', fallback, full, shadow, comparison,
-    authority,
-  };
-  console.log(JSON.stringify(result));
-  process.exitCode = authority.verified ? authority.exit : 2;
+  result.inventory = { configured: inventory, stock: stockRun.files, ...gap(inventory, stockRun.files) };
+  result.mode = !shadowRun || result.inputIssues.length ? 'unverified' : fallback ? 'full-fallback' : 'subset';
+  result.fallback = fallback;
+  result.comparison = compareRuns(full, shadow, planned, evidence, !fallback, !result.inputIssues.length);
+  result.authority = { exit: stockRun.exit, verified: stockRun.verified };
+  return report();
 }
 
 main().catch((error) => { console.error(`node-shadow: ${error.message}`); process.exitCode = 2; });
