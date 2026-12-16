@@ -69,20 +69,24 @@ function commit(root, ref) {
   return decoder.decode(git(root, 'rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`)).trim();
 }
 
-export function verifiedSubmodule(parent, path) {
-  if (!isRepoPath(path)) return false;
+export function submoduleCheckoutIssues(parent, path, pinned) {
+  if (!isRepoPath(path)) return null;
   const root = resolve(parent, path);
   try {
     const marker = lstatSync(resolve(root, '.git'));
-    if (!marker.isFile() && !marker.isDirectory()) return false;
+    if (!marker.isFile() && !marker.isDirectory()) return null;
     for (const [tag, mode, oid, stage, trackedPath] of indexEntries(parent, `:(literal)${path}`)) {
       if (trackedPath !== path || mode !== '160000' || stage !== '0' || /^[a-zS]$/.test(tag)) continue;
-      return repositoryRoot(root) === root && commit(root, 'HEAD') === oid;
+      if (repositoryRoot(root) !== root) return null;
+      const { refs, issues } = readChangeSet(root, {
+        base: oid, at: pinned ? oid : undefined, verifyWorktree: true, sameCommitCheckout: true,
+      });
+      return refs.head === oid && !issues.some(({ code }) => code === 'snapshot-not-checked-out') ? issues : null;
     }
   } catch {
-    // An unreadable marker, index or Git checkout cannot be excluded.
+    // An unreadable marker or parent index cannot identify an initialized submodule.
   }
-  return false;
+  return null;
 }
 
 function rawBlobId(file, algorithm, buffer) {

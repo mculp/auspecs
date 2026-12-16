@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { isAbsolute, parse, relative as relativePath, resolve, sep } from 'node:path';
-import { readChangeSet, verifiedSubmodule } from '../src/git.js';
+import { readChangeSet, submoduleCheckoutIssues } from '../src/git.js';
 import { relativeGitPath } from '../src/repo-path.js';
 
 export function stockSettings(root, env, execArgv) {
@@ -104,8 +104,14 @@ export function snapshot(root, configPath, at) {
     recordMetadata(path, stat);
     if (stat.isDirectory()) {
       const entries = readdirSync(actual);
-      if (path && entries.includes('.git') && verifiedSubmodule(repository, relativeGitPath(repository, actual))) {
-        repository = actual;
+      if (path && entries.includes('.git')) {
+        const submoduleIssues = submoduleCheckoutIssues(repository, relativeGitPath(repository, actual), at !== undefined);
+        if (submoduleIssues) {
+          for (const issue of submoduleIssues) {
+            issues.push({ ...issue, path: issue.path ? `${path}/${issue.path}` : path });
+          }
+          repository = actual;
+        }
       }
       const names = entries.filter((name) => actual !== repository || name !== '.git').sort();
       const children = names.map((name) => path ? `${path}/${name}` : name);

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, posix, win32 } from 'node:path';
 import test from 'node:test';
@@ -445,18 +445,107 @@ function linkDirectory(target, destination) {
   symlinkSync(target, destination, process.platform === 'win32' ? 'junction' : 'dir');
 }
 
-function addSubmodule({ dir, git }) {
+function addSubmodule({ dir, git }, files = {}) {
   const source = join(dir, 'source');
   mkdirSync(source);
   git('-C', source, 'init', '-q');
   writeFileSync(join(source, 'entry.js'), 'export const answer = 42;\n');
   writeFileSync(join(source, '.gitignore'), '/local.txt\n/nested/\n');
+  for (const [file, contents] of Object.entries(files)) {
+    mkdirSync(join(source, posix.dirname(file)), { recursive: true });
+    writeFileSync(join(source, file), contents);
+  }
   git('-C', source, 'add', '.');
   git('-C', source, '-c', 'user.name=Auspex Tests', '-c', 'user.email=auspex@example.invalid',
     '-c', 'commit.gpgsign=false', 'commit', '-qm', 'submodule working files');
   git('-c', 'protocol.file.allow=always', 'submodule', 'add', '--', source, 'vendor/shared');
   git('commit', '-qam', 'pin submodule');
 }
+
+test('pinned stock rejects a sparse submodule that omits a committed test', { skip: !node22 }, (t) => {
+  const parent = fixture(t);
+  const { root, git, run } = parent;
+  const module = 'vendor/shared';
+  const testPath = 'test/codec.test.cjs';
+  addSubmodule(parent, { [testPath]: `const test = require('node:test');
+test('pinned codec fails', () => { throw new Error('pinned failure'); });` });
+  const at = git('rev-parse', 'HEAD');
+  const sub = (...args) => git('-C', module, ...args);
+  const pin = sub('rev-parse', 'HEAD');
+
+  const complete = run('--at', at, '--retries', '0');
+  assert.equal(complete.exit, 1);
+  assert.deepEqual(complete.result.authority, { exit: 1, verified: true });
+  assert.equal(complete.result.mode, 'full-fallback');
+  assert.ok(complete.result.full[0].files.includes(`${module}/${testPath}`));
+
+  sub('sparse-checkout', 'set', '--cone', 'included');
+  assert.equal(sub('ls-files', '-v', testPath), `S ${testPath}`);
+  assert.equal(existsSync(join(root, module, testPath)), false);
+  assert.equal(sub('rev-parse', 'HEAD'), pin);
+  assert.equal(sub('status', '--porcelain'), '');
+  assert.equal(git('status', '--porcelain', '--ignore-submodules=none'), '');
+  assert.equal(spawnSync(process.execPath, ['--test'], { cwd: root, env: cleanEnv }).status, 0);
+
+  for (const args of [['--at', at], []]) {
+    const { exit, result } = run(...args, '--retries', '0');
+    assert.equal(exit, 2);
+    assert.deepEqual(result.authority, { exit: null, verified: false });
+    assert.deepEqual(result.full, []);
+    assert.deepEqual(result.checkout.issues, [{ code: 'incomplete-index', path: `${module}/${testPath}` }]);
+  }
+});
+
+test('stock rejects converted and assume-unchanged inputs at a nested gitlink', { skip: !node22 }, (t) => {
+  const middle = fixture(t);
+  addSubmodule(middle, { '.gitattributes': 'asset.txt text\n', 'asset.txt': 'pinned LF\n' });
+  const parent = fixture(t);
+  const { root, git, write, run } = parent;
+  const module = 'vendor/middle/vendor/shared';
+  const asset = `${module}/asset.txt`;
+  git('-c', 'protocol.file.allow=always', 'submodule', 'add', '--', middle.root, 'vendor/middle');
+  git('-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', '--recursive');
+  write('always.test.js', `import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+test('line-ending-sensitive consumer', () => {
+  assert.equal(readFileSync('${asset}', 'utf8'), 'pinned LF\\r\\n');
+});`);
+  git('commit', '-qam', 'pin a recursive submodule checkout');
+  const at = git('rev-parse', 'HEAD');
+  const sub = (...args) => git('-C', module, ...args);
+  const pin = sub('rev-parse', 'HEAD');
+
+  const complete = run('--at', at, '--retries', '0');
+  assert.equal(complete.exit, 1);
+  assert.deepEqual(complete.result.authority, { exit: 1, verified: true });
+  assert.equal(complete.result.mode, 'full-fallback');
+
+  function reject(args, code) {
+    assert.equal(sub('rev-parse', 'HEAD'), pin);
+    assert.equal(sub('status', '--porcelain'), '');
+    assert.equal(git('status', '--porcelain', '--ignore-submodules=none'), '');
+    const { exit, result } = run(...args, '--retries', '0');
+    assert.equal(exit, 2);
+    assert.deepEqual(result.authority, { exit: null, verified: false });
+    assert.deepEqual(result.full, []);
+    assert.deepEqual(result.checkout.issues, [{ code, path: asset }]);
+  }
+
+  sub('config', 'core.autocrlf', 'true');
+  rmSync(join(root, asset));
+  sub('checkout-index', '--force', '--index', '--', 'asset.txt');
+  assert.equal(readFileSync(join(root, asset), 'utf8'), 'pinned LF\r\n');
+  assert.equal(spawnSync(process.execPath, ['--test'], { cwd: root, env: cleanEnv }).status, 0);
+  reject(['--at', at], 'snapshot-converted-bytes');
+  reject([], 'worktree-converted-bytes');
+
+  sub('config', 'core.autocrlf', 'false');
+  write(asset, 'pinned LF\n');
+  sub('update-index', '--assume-unchanged', 'asset.txt');
+  write(asset, 'pinned LF\r\n');
+  reject(['--at', at], 'incomplete-index');
+});
 
 test('initialized submodule working files verify stock and reveal ignored input drift', { skip: !node22 }, (t) => {
   const parent = fixture(t);
