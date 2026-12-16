@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmodSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -51,6 +52,157 @@ function fixture(t) {
     { encoding: 'utf8' });
   return { root, config, git, write, run, json: (...args) => JSON.parse(run('--json', ...args)) };
 }
+
+function ciFixture(t) {
+  const repo = fixture(t);
+  const { config, git, write, json } = repo;
+  const parent = git('rev-parse', 'HEAD');
+  write('legacy.cjs', 'module.exports = 2;');
+  git('commit', '-qam', 'change covered by the predecessor');
+  const before = git('rev-parse', 'HEAD');
+  write('lib.js', 'export const x = 2;');
+  git('commit', '-qam', 'first commit in the push');
+  write('lazy.js', 'export default 2;');
+  git('commit', '-qam', 'second commit in the push');
+  const head = git('rev-parse', 'HEAD');
+  const dir = dirname(config);
+  const eventPath = join(dir, 'event.json');
+  const contextPath = join(dir, 'context.json');
+  const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
+  const event = { name: 'push', before, head, forced: false, created: false };
+  const context = {
+    policy: 'a'.repeat(64),
+    configSha256: hash(readFileSync(config)),
+    predecessor: { sha: before, policy: 'a'.repeat(64), conclusion: 'success', approved: true },
+  };
+  function save() {
+    const bytes = JSON.stringify(event);
+    writeFileSync(eventPath, bytes);
+    writeFileSync(contextPath, JSON.stringify({ ...context, eventSha256: hash(bytes) }));
+  }
+  const plan = (...args) => json('--ci-event', eventPath, '--ci-context', contextPath, ...args);
+  return { ...repo, parent, before, head, event, context, eventPath, contextPath, save, plan };
+}
+
+test('CI push selects the full before..head span and excludes earlier changes', (t) => {
+  const repo = ciFixture(t);
+  repo.save();
+  const plan = repo.plan();
+  assert.equal(plan.mode, 'selected', JSON.stringify(plan.fallback));
+  assert.equal(plan.refs.mode, 'ci-push');
+  assert.equal(plan.refs.mergeBase, repo.before);
+  assert.equal(plan.refs.head, repo.head);
+  assert.equal(plan.refs.policy, repo.context.policy);
+  assert.deepEqual(plan.selectedChecks.map(({ id }) => id), ['app', 'smoke']);
+  assert.deepEqual(plan.selectedChecks[0].reasons.map(({ path }) => path), ['lazy.js', 'lib.js']);
+  assert.deepEqual(repo.plan(), plan);
+});
+
+test('CI pull request uses the unique merge base, excluding target-only changes', (t) => {
+  const repo = ciFixture(t);
+  repo.git('checkout', '--quiet', '--detach', repo.before);
+  repo.write('other.test.js', 'export const targetOnly = true;');
+  repo.git('commit', '-qam', 'target-only change');
+  const target = repo.git('rev-parse', 'HEAD');
+  repo.git('checkout', '--quiet', '--detach', repo.head);
+  Object.assign(repo.event, { name: 'pull_request', base: target });
+  delete repo.event.before;
+  delete repo.event.created;
+  repo.save();
+  const plan = repo.plan();
+  assert.equal(plan.mode, 'selected', JSON.stringify(plan.fallback));
+  assert.equal(plan.refs.mode, 'ci-pull_request');
+  assert.equal(plan.refs.base, target);
+  assert.equal(plan.refs.mergeBase, repo.before);
+  assert.deepEqual(plan.selectedChecks.map(({ id }) => id), ['app', 'smoke']);
+  repo.context.predecessor.sha = target;
+  repo.save();
+  assertCIFallback(repo.plan(), 'ci-predecessor-sha-mismatch');
+});
+
+function assertCIFallback(plan, reason) {
+  assert.equal(plan.mode, 'full');
+  assert.equal(plan.selectedChecks.length, plan.totalChecks);
+  assert.ok(plan.fallback.some(({ code }) => code === reason), JSON.stringify(plan.fallback));
+}
+
+for (const [label, change, reason] of [
+  ['a force push even with valid ancestry', ({ event }) => { event.forced = true; }, 'ci-force-push'],
+  ['a new branch', ({ event }) => { event.created = true; }, 'ci-new-branch'],
+  ['an all-zero before SHA', ({ event }) => { event.before = '0'.repeat(40); }, 'ci-new-branch'],
+  ['manual dispatch', ({ event }) => { event.name = 'workflow_dispatch'; }, 'ci-manual-dispatch'],
+  ['an unknown event', ({ event }) => { event.name = 'custom'; }, 'ci-event-unsupported'],
+  ['an unknown forced flag', ({ event }) => { delete event.forced; }, 'ci-event-unverified'],
+  ['a revision expression in an event', ({ event }) => { event.before = '--help'; }, 'ci-event-unverified'],
+  ['a non-string SHA', ({ event }) => { event.before = { toString: null }; }, 'ci-event-unverified'],
+  ['a missing commit', ({ event }) => { event.before = '3'.repeat(40); }, 'ci-history-unverified'],
+  ['a tag object in place of a commit', ({ event, git, before }) => {
+    git('tag', '-a', '-m', 'test tag', 'before', before);
+    event.before = git('rev-parse', 'before');
+  }, 'ci-history-unverified'],
+  ['a nonancestor push even when marked nonforced', ({ event, git, before }) => {
+    event.before = git('commit-tree', 'HEAD^{tree}', '-m', 'sibling', '-p', before);
+  }, 'ci-ancestry-unverified'],
+  ['an unrelated pull request history', ({ event, git }) => {
+    event.name = 'pull_request';
+    event.base = git('commit-tree', 'HEAD^{tree}', '-m', 'orphan');
+  }, 'ci-ancestry-unverified'],
+  ['multiple pull request merge bases', ({ event, context, git, parent, before, head }) => {
+    const sibling = git('commit-tree', 'HEAD^{tree}', '-m', 'sibling', '-p', parent);
+    event.name = 'pull_request';
+    event.base = git('commit-tree', 'HEAD^{tree}', '-m', 'target merge', '-p', sibling, '-p', before);
+    event.head = git('commit-tree', 'HEAD^{tree}', '-m', 'head merge', '-p', head, '-p', sibling);
+    git('checkout', '--quiet', '--detach', event.head);
+    context.predecessor.sha = sibling;
+  }, 'ci-ancestry-unverified'],
+  ['a failed predecessor', ({ context }) => { context.predecessor.conclusion = 'failure'; }, 'ci-predecessor-not-green'],
+  ['a cancelled predecessor', ({ context }) => { context.predecessor.conclusion = 'cancelled'; }, 'ci-predecessor-not-green'],
+  ['an unknown predecessor conclusion', ({ context }) => { delete context.predecessor.conclusion; }, 'ci-predecessor-not-green'],
+  ['a skipped predecessor', ({ context }) => { context.predecessor.conclusion = 'skipped'; }, 'ci-predecessor-not-green'],
+  ['a missing predecessor', ({ context }) => { delete context.predecessor; }, 'ci-predecessor-unverified'],
+  ['an unapproved predecessor', ({ context }) => { context.predecessor.approved = false; }, 'ci-predecessor-unapproved'],
+  ['a different predecessor policy', ({ context }) => { context.predecessor.policy = 'b'.repeat(64); }, 'ci-predecessor-policy-mismatch'],
+  ['a different predecessor commit', ({ context, parent }) => { context.predecessor.sha = parent; }, 'ci-predecessor-sha-mismatch'],
+  ['a different config digest', ({ context }) => { context.configSha256 = 'a'.repeat(64); }, 'ci-policy-config-mismatch'],
+  ['a different checkout', ({ git, before }) => git('checkout', '--quiet', '--detach', before), 'snapshot-not-checked-out'],
+  ['a dirty checkout', ({ write }) => write('lib.js', 'export const x = 3;'), 'snapshot-worktree-dirty'],
+  ['a missing historical parent behind the range', ({ git, root, parent }) => {
+    git('commit-graph', 'write', '--reachable');
+    rmSync(join(root, git('rev-parse', '--git-path', 'objects'), parent.slice(0, 2), parent.slice(2)));
+  }, 'ci-history-unverified'],
+]) {
+  test(`CI falls back for ${label}`, (t) => {
+    const repo = ciFixture(t);
+    change(repo);
+    repo.save();
+    assertCIFallback(repo.plan(), reason);
+  });
+}
+
+test('CI falls back on missing, malformed, tampered, or checkout-controlled evidence', (t) => {
+  const repo = ciFixture(t);
+  assertCIFallback(repo.plan(), 'ci-context-unverified');
+  repo.save();
+  assertCIFallback(repo.json('--ci-context', repo.contextPath), 'ci-event-unverified');
+  assertCIFallback(repo.json('--ci-event', repo.eventPath), 'ci-context-unverified');
+  writeFileSync(repo.eventPath, JSON.stringify({ ...repo.event, head: repo.before }));
+  assertCIFallback(repo.plan(), 'ci-event-unverified');
+  writeFileSync(repo.contextPath, '{');
+  assertCIFallback(repo.plan(), 'ci-context-unverified');
+  repo.save();
+  const inCheckout = join(repo.root, 'context.json');
+  symlinkSync(repo.contextPath, inCheckout);
+  assertCIFallback(repo.json('--ci-event', repo.eventPath, '--ci-context', inCheckout), 'ci-context-in-checkout');
+});
+
+test('CI falls back for shallow history even when both endpoints are available', (t) => {
+  const repo = ciFixture(t);
+  const shallow = join(dirname(repo.config), 'shallow');
+  repo.save();
+  repo.git('clone', '--quiet', '--depth=3', pathToFileURL(repo.root).href, shallow);
+  const plan = repo.plan('--root', shallow);
+  assertCIFallback(plan, 'shallow-history');
+});
 
 function scopedFixture(t) {
   const repo = fixture(t);

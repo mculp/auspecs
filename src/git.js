@@ -11,7 +11,7 @@ const conversionAttributes = new Set(['text', 'crlf', 'eol', 'ident', 'filter', 
 function runGit(root, args, input) {
   return execFileSync('git', ['--no-replace-objects', '-c', 'core.fsmonitor=false', ...args], {
     cwd: root,
-    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1' },
     stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
     input,
     maxBuffer: 64 * 1024 * 1024,
@@ -68,6 +68,29 @@ function diff(root, ...range) {
 
 function commit(root, ref) {
   return decoder.decode(git(root, 'rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`)).trim();
+}
+
+function uniqueMergeBase(root, base, head) {
+  const bases = decoder.decode(git(root, 'merge-base', '--all', base, head)).trim().split('\n');
+  if (bases.length !== 1) throw new Error('Ambiguous merge base.');
+  return bases[0];
+}
+
+function ciHistoryIssue(root, { base, head }) {
+  try {
+    const grafts = decoder.decode(git(root, 'rev-parse', '--git-path', 'info/grafts')).replace(/\n$/, '');
+    if (process.env.GIT_GRAFT_FILE !== undefined || process.env.GIT_SHALLOW_FILE !== undefined ||
+        lstatSync(resolve(root, grafts), { throwIfNoEntry: false })) return 'ci-history-unverified';
+    if (decoder.decode(git(root, 'rev-parse', '--is-shallow-repository')).trim() !== 'false') {
+      return 'shallow-history';
+    }
+    if (commit(root, base) !== base || commit(root, head) !== head) return 'ci-history-unverified';
+    // Merge-base alone can succeed before reaching a missing parent. Walk both
+    // histories with the commit graph cache disabled to check the objects.
+    git(root, '-c', 'core.commitGraph=false', 'rev-list', '--quiet', base, head, '--');
+  } catch {
+    return 'ci-history-unverified';
+  }
 }
 
 export function readSubmoduleCheckout(root, oid, pinned) {
@@ -155,36 +178,55 @@ function verifyAuditConfig(root, { auditedAt, head, configPath, tracked, changes
 }
 
 export function readChangeSet(root, {
-  base = 'origin/main', at, auditedAt, configPath, verifyWorktree = false, sameCommitCheckout = false,
+  base = 'origin/main', at, auditedAt, configPath, verifyWorktree = false, sameCommitCheckout = false, ci,
 } = {}) {
+  if (ci) {
+    base = ci.base ?? null;
+    at = ci.head ?? null;
+  }
   const refs = {
-    mode: at === undefined ? 'worktree' : 'commit',
+    mode: ci ? (ci.name ? `ci-${ci.name}` : 'ci') : (at === undefined ? 'worktree' : 'commit'),
     baseRef: base,
     headRef: at ?? 'HEAD',
     base: null,
     head: null,
     mergeBase: null,
+    ...(ci?.policy && { policy: ci.policy }),
   };
   const issues = [];
   const changes = [];
   const files = new Set();
   const gitlinks = new Map();
-  let digest = null;
   const auditChanges = [];
+  const result = { refs, changes, issues, digest: null, files, gitlinks,
+    ...(auditedAt !== undefined && { auditChanges }) };
   const scopedWorktree = at === undefined && auditedAt !== undefined;
   const verifyWorkspaceBytes = at === undefined && (scopedWorktree || verifyWorktree);
   const verifyCheckout = at !== undefined || verifyWorkspaceBytes;
+  function fallback(code) {
+    issues.push({ code });
+    return result;
+  }
   try {
+    if (ci) {
+      const issue = ci.issue?.code ?? ciHistoryIssue(root, ci);
+      if (issue) return fallback(issue);
+    }
     const checkedOut = commit(root, 'HEAD');
     refs.head = at === undefined ? checkedOut : commit(root, at);
     refs.base = commit(root, base);
-    if (!(sameCommitCheckout && refs.base === refs.head) &&
+    if (!ci && !(sameCommitCheckout && refs.base === refs.head) &&
         decoder.decode(git(root, 'rev-parse', '--is-shallow-repository')).trim() === 'true') {
       issues.push({ code: 'shallow-history' });
     }
-    const bases = decoder.decode(git(root, 'merge-base', '--all', refs.base, refs.head)).trim().split('\n');
-    if (bases.length !== 1) throw new Error('Ambiguous merge base.');
-    [refs.mergeBase] = bases;
+    try {
+      refs.mergeBase = uniqueMergeBase(root, refs.base, refs.head);
+    } catch (error) {
+      if (ci) return fallback('ci-ancestry-unverified');
+      throw error;
+    }
+    if (ci?.name === 'push' && refs.mergeBase !== refs.base) return fallback('ci-ancestry-unverified');
+    if (ci && refs.mergeBase !== ci.predecessor) return fallback('ci-predecessor-sha-mismatch');
     if (verifyCheckout) verifyStatSettings(root, issues);
 
     // Lowercase index tags mark assume-unchanged paths. S marks skip-worktree.
@@ -264,12 +306,12 @@ export function readChangeSet(root, {
     for (const change of changes) {
       if (change.special) issues.push({ code: 'special-file', path: change.path });
     }
-    digest = fingerprint([
+    result.digest = fingerprint([
       committed.toString('base64'), staged.toString('base64'), unstaged.toString('base64'),
       untracked, fileDigests, ...(auditDiff ? [auditDiff.toString('base64')] : []),
     ]);
   } catch {
     issues.push({ code: 'incomplete-diff' });
   }
-  return { refs, changes, issues, digest, files, gitlinks, ...(auditedAt !== undefined && { auditChanges }) };
+  return result;
 }

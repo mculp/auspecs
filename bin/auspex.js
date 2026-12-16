@@ -3,16 +3,19 @@ import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { readCIEvidence } from '../src/ci-event.js';
 import { readChangeSet, repositoryRoot } from '../src/git.js';
 import { nodeImportGraph } from '../src/node-graph.js';
 import { createPlan } from '../src/planner.js';
 import { relativeGitPath } from '../src/repo-path.js';
 import { readScope, scopedImportGraph } from '../src/scope.js';
 
-const usage = 'Usage: auspex [--dry | --json] [--root DIR] [--config FILE] [--base REF] [--at REF]';
+const usage = 'Usage: auspex [--dry | --json] [--root DIR] [--config FILE] ' +
+  '[--base REF] [--at REF]\n       or: auspex [--dry | --json] [--root DIR] [--config FILE] ' +
+  '--ci-event EVENT.json --ci-context CONTEXT.json';
 const implementation = [
   import.meta.url,
-  ...['git.js', 'node-graph.js', 'planner.js', 'repo-path.js', 'scope.js']
+  ...['ci-event.js', 'git.js', 'node-graph.js', 'planner.js', 'repo-path.js', 'scope.js']
     .map((file) => new URL(`../src/${file}`, import.meta.url)),
 ];
 
@@ -79,6 +82,8 @@ async function main() {
       config: { type: 'string' },
       base: { type: 'string' },
       at: { type: 'string' },
+      'ci-event': { type: 'string' },
+      'ci-context': { type: 'string' },
     },
   });
   if (values.help) {
@@ -86,12 +91,16 @@ async function main() {
     return;
   }
   if (values.dry && values.json) throw new Error('Choose one of --dry and --json.');
+  const ciMode = values['ci-event'] !== undefined || values['ci-context'] !== undefined;
+  if (ciMode && (values.base !== undefined || values.at !== undefined)) {
+    throw new Error('CI event planning supplies the base and tested commit.');
+  }
 
   const root = repositoryRoot(values.root ?? process.cwd());
   const configPath = resolve(root, values.config ?? 'auspex.json');
   const configTarget = realpathSync(configPath);
-  const configBytes = readFileSync(configPath, 'utf8');
-  const config = JSON.parse(configBytes);
+  const configBytes = readFileSync(configPath);
+  const config = JSON.parse(configBytes.toString('utf8'));
   if (!config || !Array.isArray(config.checks) || !config.checks.length ||
       Object.keys(config).some((key) => !['checks', 'policy', 'scope'].includes(key))) {
     throw new Error('The config needs a nonempty checks array and may include policy and scope.');
@@ -107,7 +116,11 @@ async function main() {
     }
   }
   const gitOptions = { ...values, auditedAt: scope?.auditedAt, configPath: relativeGitPath(root, configTarget) };
-  const changeSet = readChangeSet(root, gitOptions);
+  function readChanges() {
+    const ci = ciMode ? readCIEvidence(root, values['ci-event'], values['ci-context'], configBytes) : undefined;
+    return readChangeSet(root, { ...gitOptions, ci });
+  }
+  const changeSet = readChanges();
   if (scopeIssue) changeSet.issues.push(scopeIssue);
   flagChangedFiles(changeSet, root, [configPath, configTarget], 'selector-policy');
   flagChangedFiles(changeSet, root, implementation.map(fileURLToPath), 'selector-implementation');
@@ -116,13 +129,13 @@ async function main() {
     providers.push(scope
       ? await scopedImportGraph({ root, scope, changeSet, policy })
       : await nodeImportGraph({ root, checks, files: changeSet.files }));
-    const recheck = readChangeSet(root, gitOptions);
+    const recheck = readChanges();
     if (recheck.issues.length || recheck.digest !== changeSet.digest ||
         JSON.stringify(recheck.refs) !== JSON.stringify(changeSet.refs)) {
       changeSet.issues.push({ code: 'worktree-changed-during-planning' });
     }
   }
-  if (readFileSync(configPath, 'utf8') !== configBytes) {
+  if (!readFileSync(configPath).equals(configBytes)) {
     throw new Error('The check inventory or policy changed during planning. Retry.');
   }
   const plan = createPlan({ changeSet, checks, policy, providers, scope });

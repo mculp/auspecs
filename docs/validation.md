@@ -39,3 +39,5 @@ For a batch, save a pinned base, a manifest of patches, a frozen input content f
 ## CI minutes
 
 Measure each job as `ceil(seconds / 60)`, including setup, planner, retries, and audits. Compare summed weekly minutes against the baseline of 723 rounded Linux minutes across 137 jobs in 7 days. The 272-second test step and 18 seconds of other time are medians, not per-job totals.
+
+See [CI planning and minute replay](ci.md) for the ledger format and seven-day shadow recipe.

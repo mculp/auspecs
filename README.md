@@ -34,6 +34,7 @@ The Node provider follows static imports and re-exports, literal dynamic imports
 
 - [Design](docs/design.md)
 - [Validation](docs/validation.md)
+- [CI planning and minute replay](docs/ci.md)
 - [Roadmap](docs/roadmap.md)
 - [Chunky adapter](docs/adapters/chunky.md)
 - [Ruby Minitest adapter](docs/adapters/ruby-minitest.md)
