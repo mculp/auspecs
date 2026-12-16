@@ -297,6 +297,7 @@ export function readChangeSet(root, {
   const issues = [];
   const changes = [];
   const files = new Set();
+  let hasSymlinks = false;
   const gitlinks = new Map();
   const auditChanges = [];
   const result = { refs, changes, issues, digest: null, files, gitlinks,
@@ -336,6 +337,7 @@ export function readChangeSet(root, {
       if (/^[a-zS]$/.test(tag)) issues.push({ code: 'incomplete-index', path });
       if (stage === '0' && ['100644', '100755'].includes(mode)) tracked.set(path, oid);
       if (stage === '0' && mode === '160000') gitlinks.set(path, oid);
+      if (mode === '120000') hasSymlinks = true;
       // Git can materialize a symlink as a file containing the link target.
       if (verifyCheckout && stage === '0' && mode === '120000' &&
           lstatSync(resolve(root, path), { throwIfNoEntry: false })?.isFile()) {
@@ -401,6 +403,7 @@ export function readChangeSet(root, {
               head: headChanges,
               predecessor: cumulativeChanges(git, auditedAt, predecessor,
                 parseDiff(diff(git, auditedAt, predecessor)), introducedConfig),
+              ...(hasSymlinks || gitlinks.size ? { mayHaveLinks: true } : {}),
             };
           }
         }

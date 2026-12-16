@@ -388,6 +388,50 @@ test('CI rejects an unverified literal read through a preserved link outside the
   assert.ok(plan.fallback.some(({ path, from }) => path === 'asset-link' && from === 'linked-reader.mjs'));
 });
 
+for (const [label, alias, request, later, code, namespace] of [
+  ['ordinary URL on the first push', 'asset-link.js', '"./asset-link.js"', false, 'scope-unverified-read'],
+  ['encoded space', 'asset link.js', '"./asset%20link.js"', true, 'scope-unverified-read'],
+  ['query', 'asset-link.js', '"./asset-link.js?raw"', true, 'scope-unverified-read'],
+  ['fragment', 'asset-link.js', '"./asset-link.js#raw"', true, 'scope-unverified-read'],
+  ['encoded ignored link', 'ignored.txt', '"./ignored%2Etxt"', false, 'scope-unverified-read'],
+  ['computed URL', 'asset-link.js', 'target', false, 'scope-unverified-runtime'],
+  ['opaque fs import', 'asset-link.js', '"./asset-link.js"', false, 'scope-unverified-runtime', true],
+]) {
+  test(`CI includes the seeded failing linked reader with ${label}`, (t) => {
+    const reader = 'linked-reader.test.js';
+    const repo = scopedCIFixture(t, ({ root, write, config }) => {
+      symlinkSync('beta.js', join(root, alias));
+      const fsImport = namespace ? '* as fs' : '{ readFileSync }';
+      write(reader, `import assert from 'node:assert/strict';\nimport ${fsImport} from 'node:fs';\n` +
+        (request === 'target' ? `const target = ${JSON.stringify(`./${alias}`)};\n` : '') +
+        `assert.match(${namespace ? 'fs.' : ''}readFileSync(new URL(${request}, import.meta.url), 'utf8'), /beta = 1;/);\n`);
+      const inventory = JSON.parse(readFileSync(config, 'utf8'));
+      inventory.checks.push({ id: 'linked-reader', path: reader });
+      writeFileSync(config, JSON.stringify(inventory));
+    });
+    const predecessor = later ? repo.advance('lib.js', 'export const x = 2;') : repo.intro;
+    const stockBefore = runNodeTests(repo.root);
+    assert.equal(stockBefore.status, 0, stockBefore.stdout);
+    assert.match(stockBefore.stdout, /^# pass 5$/m);
+    assert.match(stockBefore.stdout, /^# skipped 0$/m);
+    repo.advance('beta.js', 'export const beta = 2;');
+    const plan = repo.plan(predecessor);
+    assertCIFallback(plan, code);
+    assert.equal(plan.refs.mergeBase, predecessor);
+    assert.ok(plan.selectedChecks.some(({ path }) => path === reader));
+    assert.ok(plan.fallback.some((reason) => reason.code === code && (code === 'scope-unverified-read'
+      ? reason.path === alias && reason.from === reader : reason.path === reader)));
+    for (const paths of [undefined, plan.selectedChecks.map(({ path }) => path)]) {
+      const stock = runNodeTests(repo.root, paths);
+      assert.equal(stock.status, 1, stock.stdout);
+      assert.match(stock.stdout, /^not ok \d+ - linked-reader\.test\.js$/m);
+      assert.match(stock.stdout, /^# pass 4$/m);
+      assert.match(stock.stdout, /^# fail 1$/m);
+      assert.match(stock.stdout, /^# skipped 0$/m);
+    }
+  });
+}
+
 test('CI retains an undeclared import impact through an unchanged link', (t) => {
   const repo = scopedCIFixture(t, ({ root, write }) => {
     symlinkSync('beta.js', join(root, 'linked-beta.js'));
