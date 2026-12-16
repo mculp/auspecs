@@ -373,39 +373,68 @@ test('CI proves both cumulative scopes and keeps the genuine second-push selecti
   assertCIFallback(repo.json('--config', 'auspex.json', '--base', first, '--at', head), 'scope-audit-drift');
 });
 
-for (const storage of ['loose', 'packed']) {
-  test(`CI preserves scoped selection in a local clone with shared ${storage} objects`, (t) => {
+for (const storage of ['loose', 'packed', 'multi-pack index', 'split commit graph']) {
+  test(`CI preserves scoped selection in a local clone with shared ${storage} storage`, (t) => {
     const repo = scopedCIFixture(t);
     const first = repo.advance('lib.js', 'export const x = 2;');
     const before = runNodeTests(repo.root);
     assert.equal(before.status, 0, before.stdout);
     assert.match(before.stdout, /^# pass 4$/m);
     assert.match(before.stdout, /^# skipped 0$/m);
+    if (storage === 'multi-pack index') repo.git('gc', '--quiet');
+    if (storage === 'split commit graph') repo.git('commit-graph', 'write', '--reachable', '--split=no-merge');
     const head = repo.advance('beta.js', 'export const beta = 2;');
     const ordinary = repo.plan(first);
     assert.equal(ordinary.mode, 'selected');
     assert.deepEqual(ordinary.selectedChecks.map(({ id }) => id), ['other', 'smoke']);
+    const objectDir = '.git/objects';
+    const indexes = [];
     if (storage === 'packed') repo.git('gc', '--quiet');
+    if (storage === 'multi-pack index') {
+      repo.git('repack', '--quiet');
+      assert.equal(readdirSync(join(repo.root, objectDir, 'pack')).filter((path) => path.endsWith('.pack')).length, 2);
+      repo.git('multi-pack-index', 'write');
+      repo.git('multi-pack-index', 'verify');
+      indexes.push('pack/multi-pack-index');
+    }
+    if (storage === 'split commit graph') {
+      repo.git('commit-graph', 'write', '--reachable', '--split=no-merge');
+      repo.git('commit-graph', 'verify');
+      const graphs = 'info/commit-graphs';
+      const shards = readFileSync(join(repo.root, objectDir, graphs, 'commit-graph-chain'), 'utf8').trim().split('\n');
+      assert.equal(shards.length, 2);
+      indexes.push(`${graphs}/commit-graph-chain`, ...shards.map((shard) => `${graphs}/graph-${shard}.graph`));
+    }
 
     const directory = dirname(repo.root);
     const shared = join(directory, 'shared');
     const copied = join(directory, 'copied');
     repo.git('clone', '--quiet', '--local', repo.root, shared);
     repo.git('clone', '--quiet', '--local', '--no-hardlinks', repo.root, copied);
-    const objectDir = '.git/objects';
-    const object = storage === 'packed'
+    const object = storage === 'packed' || storage === 'multi-pack index'
       ? `pack/${readdirSync(join(shared, objectDir, 'pack')).find((path) => path.endsWith('.pack'))}`
       : `${head.slice(0, 2)}/${head.slice(2)}`;
     const sharedObject = join(shared, objectDir, object);
-    const source = statSync(join(repo.root, objectDir, object), { bigint: true });
-    const linked = statSync(sharedObject, { bigint: true });
-    assert.equal(linked.ino, source.ino);
-    assert.ok(linked.nlink > 1n);
-    assert.equal(statSync(join(copied, objectDir, object)).nlink, 1);
+    for (const path of [object, ...indexes]) {
+      const source = statSync(join(repo.root, objectDir, path), { bigint: true });
+      const linked = statSync(join(shared, objectDir, path), { bigint: true });
+      assert.equal(linked.ino, source.ino);
+      assert.ok(linked.nlink > 1n);
+      assert.equal(statSync(join(copied, objectDir, path)).nlink, 1);
+    }
     const args = ['--config', 'auspex.json', '--ci-event', join(directory, 'event.json'),
       '--ci-context', join(directory, 'context.json')];
     assert.deepEqual(repo.json('--root', shared, ...args), ordinary);
     assert.deepEqual(repo.json('--root', copied, ...args), ordinary);
+
+    if (indexes.length) {
+      const metadata = `${objectDir}/${indexes[0]}`;
+      const backup = `${metadata}.backup`;
+      linkSync(join(shared, metadata), join(shared, backup));
+      const extra = repo.json('--root', shared, ...args);
+      assertCIFallback(extra, 'scope-hard-link-unverified');
+      assert.deepEqual(extra.fallback, [{ code: 'scope-hard-link-unverified', path: backup }]);
+    }
 
     if (storage === 'loose') {
       const ignored = 'ignored.txt';

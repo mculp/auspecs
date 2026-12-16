@@ -91,10 +91,12 @@ function privateObjectPaths(root, git) {
     if (dir !== admin || common !== admin || store !== objects || rest.length) return;
     if (format !== 'sha1' && format !== 'sha256') return;
     const digits = format === 'sha1' ? 40 : 64;
-    // Local clones share object payloads and the indexes made by Git gc.
+    // Local clones share object payloads and Git's private indexes.
     const loose = `[a-f0-9]{2}/[a-f0-9]{${digits - 2}}`;
     const pack = `pack/pack-[a-f0-9]{${digits}}\\.(?:pack|idx|rev|bitmap|mtimes)`;
-    return new RegExp(`^\\.git/objects/(?:${loose}|${pack}|info/(?:commit-graph|packs))$`);
+    const splitGraph = `commit-graphs/(?:commit-graph-chain|graph-[a-f0-9]{${digits}}\\.graph)`;
+    const info = `info/(?:commit-graph|packs|${splitGraph})`;
+    return new RegExp(`^\\.git/objects/(?:${loose}|${pack}|pack/multi-pack-index|${info})$`);
   } catch {
     // Keep inspecting all regular files when Git's storage layout is unclear.
   }
