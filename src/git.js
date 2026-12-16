@@ -3,6 +3,7 @@ import { closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync, real
 import { resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { fingerprint, isRepoPath } from './planner.js';
+import { gitMarker } from './repo-path.js';
 
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const conversionAttributes = new Set(['text', 'crlf', 'eol', 'ident', 'filter', 'working-tree-encoding']);
@@ -26,6 +27,15 @@ function paths(output) {
   if (!value) return [];
   if (!value.endsWith('\0')) throw new Error('Incomplete Git paths.');
   return value.slice(0, -1).split('\0');
+}
+
+function* indexEntries(root) {
+  for (const entry of paths(git(root, 'ls-files', '-v', '--stage', '-z', '--'))) {
+    const record = /^([a-z]) (\d{6}) ([0-9a-f]+) ([0-3])\t([\s\S]*)$/i.exec(entry);
+    if (!record) throw new Error('Unexpected index record.');
+    if (!isRepoPath(record[5])) throw new Error('Unexpected index path.');
+    yield record.slice(1);
+  }
 }
 
 function parseDiff(output) {
@@ -58,6 +68,23 @@ function diff(root, ...range) {
 
 function commit(root, ref) {
   return decoder.decode(git(root, 'rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`)).trim();
+}
+
+export function readSubmoduleCheckout(root, oid, pinned) {
+  try {
+    if (!lstatSync(root).isDirectory() || realpathSync(root) !== root) return null;
+    const marker = gitMarker(root);
+    if (!marker || repositoryRoot(root) !== root) return null;
+    const { refs, issues, gitlinks } = readChangeSet(root, {
+      base: oid, at: pinned ? oid : undefined, verifyWorktree: true, sameCommitCheckout: true,
+    });
+    if (refs.head === oid && !issues.some(({ code }) => code === 'snapshot-not-checked-out')) {
+      return { marker, issues, gitlinks };
+    }
+  } catch {
+    // An unavailable worktree or unreadable marker cannot identify an initialized submodule.
+  }
+  return null;
 }
 
 function rawBlobId(file, algorithm, buffer) {
@@ -127,7 +154,9 @@ function verifyAuditConfig(root, { auditedAt, head, configPath, tracked, changes
   issues.push({ code: 'scope-audit-drift', path: configPath, detail: auditedAt });
 }
 
-export function readChangeSet(root, { base = 'origin/main', at, auditedAt, configPath } = {}) {
+export function readChangeSet(root, {
+  base = 'origin/main', at, auditedAt, configPath, verifyWorktree = false, sameCommitCheckout = false,
+} = {}) {
   const refs = {
     mode: at === undefined ? 'worktree' : 'commit',
     baseRef: base,
@@ -139,15 +168,18 @@ export function readChangeSet(root, { base = 'origin/main', at, auditedAt, confi
   const issues = [];
   const changes = [];
   const files = new Set();
+  const gitlinks = new Map();
   let digest = null;
   const auditChanges = [];
   const scopedWorktree = at === undefined && auditedAt !== undefined;
-  const verifyCheckout = at !== undefined || scopedWorktree;
+  const verifyWorkspaceBytes = at === undefined && (scopedWorktree || verifyWorktree);
+  const verifyCheckout = at !== undefined || verifyWorkspaceBytes;
   try {
     const checkedOut = commit(root, 'HEAD');
     refs.head = at === undefined ? checkedOut : commit(root, at);
     refs.base = commit(root, base);
-    if (decoder.decode(git(root, 'rev-parse', '--is-shallow-repository')).trim() === 'true') {
+    if (!(sameCommitCheckout && refs.base === refs.head) &&
+        decoder.decode(git(root, 'rev-parse', '--is-shallow-repository')).trim() === 'true') {
       issues.push({ code: 'shallow-history' });
     }
     const bases = decoder.decode(git(root, 'merge-base', '--all', refs.base, refs.head)).trim().split('\n');
@@ -157,13 +189,10 @@ export function readChangeSet(root, { base = 'origin/main', at, auditedAt, confi
 
     // Lowercase index tags mark assume-unchanged paths. S marks skip-worktree.
     const tracked = new Map();
-    for (const entry of paths(git(root, 'ls-files', '-v', '--stage', '-z'))) {
-      const record = /^([a-z]) (\d{6}) ([0-9a-f]+) ([0-3])\t([\s\S]*)$/i.exec(entry);
-      if (!record) throw new Error('Unexpected index record.');
-      const [, tag, mode, oid, stage, path] = record;
-      if (!isRepoPath(path)) throw new Error('Unexpected index path.');
+    for (const [tag, mode, oid, stage, path] of indexEntries(root)) {
       if (/^[a-zS]$/.test(tag)) issues.push({ code: 'incomplete-index', path });
       if (stage === '0' && ['100644', '100755'].includes(mode)) tracked.set(path, oid);
+      if (stage === '0' && mode === '160000') gitlinks.set(path, oid);
       // Git can materialize a symlink as a file containing the link target.
       if (verifyCheckout && stage === '0' && mode === '120000' &&
           lstatSync(resolve(root, path), { throwIfNoEntry: false })?.isFile()) {
@@ -195,7 +224,7 @@ export function readChangeSet(root, { base = 'origin/main', at, auditedAt, confi
     }
     changes.push(...workspaceChanges);
     const changedPaths = new Set(changes.map(({ path }) => path));
-    if (scopedWorktree) {
+    if (verifyWorkspaceBytes) {
       // The runner sees the checkout even when Git recorded normalized bytes
       // in the index or commit. Hash requested files before trusting them.
       for (const path of changedPaths) workspaceBytes.add(path);
@@ -242,5 +271,5 @@ export function readChangeSet(root, { base = 'origin/main', at, auditedAt, confi
   } catch {
     issues.push({ code: 'incomplete-diff' });
   }
-  return { refs, changes, issues, digest, files, ...(auditedAt !== undefined && { auditChanges }) };
+  return { refs, changes, issues, digest, files, gitlinks, ...(auditedAt !== undefined && { auditChanges }) };
 }
