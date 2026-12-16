@@ -1,4 +1,5 @@
 import { ancestor } from 'acorn-walk';
+import { lstatSync } from 'node:fs';
 import { isBuiltin } from 'node:module';
 import { posix, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -217,8 +218,26 @@ export async function ciScopedImportGraph({ root, scope, changeSet, checks, poli
   if (!result.issues.length && predecessor.length) {
     try {
       const proof = await withPredecessorSnapshot(root, changeSet,
-        (snapshot, files) => prove(snapshot, files, predecessor));
-      result.issues.push(...proof.issues);
+        async (snapshot, files, links) => {
+          const previous = await prove(snapshot, files, predecessor);
+          if (!links.size) return previous.issues;
+          // A literal read through a link must not disappear from the impact
+          // graph when the reader is outside the mapped scope.
+          const linkedReads = [...result.provider.outsideScope, ...previous.provider.outsideScope]
+            .filter(({ code, path }) => {
+              if (code !== 'scope-unverified-read') return false;
+              // Inspect the verified snapshot's leaf without following it.
+              // This also catches alternate case spellings on such volumes.
+              try {
+                return lstatSync(resolve(snapshot, path), { throwIfNoEntry: false })?.isSymbolicLink();
+              } catch (error) {
+                if (error.code === 'ENOTDIR') return false;
+                throw error;
+              }
+            });
+          return [...previous.issues, ...linkedReads];
+        });
+      result.issues.push(...proof);
     } catch {
       result.issues.push({ code: 'scope-predecessor-unavailable', detail: changeSet.refs.mergeBase });
     }

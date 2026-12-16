@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { readChangeSet } from '../src/git.js';
+import { readChangeSet, withPredecessorSnapshot } from '../src/git.js';
 
 const cli = fileURLToPath(new URL('../bin/auspex.js', import.meta.url));
 
@@ -276,13 +276,14 @@ function scopedFixture(t) {
   return { ...repo, selection, save, reader };
 }
 
-function scopedCIFixture(t) {
+function scopedCIFixture(t, configure = () => {}) {
   const repo = fixture(t);
   const { root, config, git, write, json } = repo;
   const alphaSource = 'export const x = 1;\n';
   write('beta.js', 'export const beta = 1;\n');
   write('other.test.js', "import assert from 'node:assert/strict';\nimport { beta } from './beta.js';\nassert.ok(beta > 0);\n");
   write('assets/blue.json', '20');
+  configure(repo);
   git('add', '.');
   git('commit', '-qm', 'audit inputs');
   const audit = git('rev-parse', 'HEAD');
@@ -348,6 +349,80 @@ test('CI proves both cumulative scopes and keeps the genuine second-push selecti
   assertCIFallback(repo.plan(first, { approval: { conclusion: 'failure' } }), 'ci-predecessor-not-green');
   assertCIFallback(repo.json('--config', 'auspex.json', '--base', first, '--at', head), 'scope-audit-drift');
 });
+
+test('CI preserves an unrelated unchanged link to a regular predecessor file', async (t) => {
+  const linkPath = 'links/asset-link';
+  const linkText = '../assets/blue.json';
+  const repo = scopedCIFixture(t, ({ root }) => {
+    mkdirSync(join(root, 'links'));
+    symlinkSync(linkText, join(root, linkPath));
+  });
+  const first = repo.advance('lib.js', 'export const x = 2;');
+  assert.equal(runNodeTests(repo.root).status, 0);
+  const head = repo.advance('beta.js', 'export const beta = 2;');
+  const changeSet = readChangeSet(realpathSync(repo.root), { base: first, at: head });
+  assert.deepEqual(changeSet.issues, []);
+  await withPredecessorSnapshot(realpathSync(repo.root), changeSet, (snapshot, files) => {
+    assert.ok(files.has(linkPath));
+    assert.equal(readlinkSync(join(snapshot, linkPath)), linkText);
+    assert.equal(readFileSync(join(snapshot, 'assets/blue.json'), 'utf8'), '20');
+    assert.equal(readFileSync(join(snapshot, 'beta.js'), 'utf8'), 'export const beta = 1;\n');
+  });
+  const plan = repo.plan(first);
+  assert.equal(plan.mode, 'selected', JSON.stringify(plan.fallback));
+  assert.deepEqual(plan.selectedChecks.map(({ id }) => id), ['other', 'smoke']);
+});
+
+test('CI rejects an unverified literal read through a preserved link outside the mapped scope', (t) => {
+  const repo = scopedCIFixture(t, ({ root, write }) => {
+    symlinkSync('assets/blue.json', join(root, 'asset-link'));
+    write('legacy.test.cjs', "require('./linked-reader.mjs');\n");
+    write('linked-reader.mjs', "import { readFileSync } from 'node:fs';\n" +
+      "readFileSync(new URL('./asset-link', import.meta.url), 'utf8');\n");
+  });
+  const first = repo.advance('lib.js', 'export const x = 2;');
+  assert.equal(runNodeTests(repo.root).status, 0);
+  repo.advance('beta.js', 'export const beta = 2;');
+  const plan = repo.plan(first);
+  assertCIFallback(plan, 'scope-unverified-read');
+  assert.ok(plan.fallback.some(({ path, from }) => path === 'asset-link' && from === 'linked-reader.mjs'));
+});
+
+test('CI retains an undeclared import impact through an unchanged link', (t) => {
+  const repo = scopedCIFixture(t, ({ root, write }) => {
+    symlinkSync('beta.js', join(root, 'linked-beta.js'));
+    write('legacy.test.cjs', "require('./linked-beta.js');\n");
+  });
+  const first = repo.advance('lib.js', 'export const x = 2;');
+  assert.equal(runNodeTests(repo.root).status, 0);
+  repo.advance('beta.js', 'export const beta = 2;');
+  const plan = repo.plan(first);
+  assertCIFallback(plan, 'scope-undeclared-impact');
+  assert.ok(plan.fallback.some(({ path, from }) => path === 'beta.js' && from === 'legacy.test.cjs'));
+});
+
+for (const [label, target] of [
+  ['external', '../config.json'],
+  ['absolute', '/assets/blue.json'],
+  ['dangling', 'assets/missing.json'],
+  ['looping', 'asset-link'],
+  ['directory', 'assets'],
+  ['missing path component before a parent traversal', 'missing/../assets/blue.json'],
+  ['link before a parent traversal', 'another-link/../assets/blue.json'],
+  ['link chain', 'another-link'],
+]) {
+  test(`CI rejects an unchanged ${label} predecessor link`, (t) => {
+    const repo = scopedCIFixture(t, ({ root }) => {
+      symlinkSync('assets/blue.json', join(root, 'another-link'));
+      symlinkSync(target, join(root, 'asset-link'));
+    });
+    const first = repo.advance('lib.js', 'export const x = 2;');
+    repo.advance('beta.js', 'export const beta = 2;');
+    const plan = repo.plan(first);
+    assertCIFallback(plan, 'scope-predecessor-unavailable');
+    assert.deepEqual(plan.fallback, [{ code: 'scope-predecessor-unavailable', detail: first }]);
+  });
+}
 
 test('CI rechecks undeclared imports on the cumulative head', (t) => {
   const repo = scopedCIFixture(t);

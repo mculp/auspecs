@@ -1,8 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import { closeSync, constants, copyFileSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync,
-  readFileSync, readSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+  readFileSync, readlinkSync, readSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { fingerprint, isRepoPath } from './planner.js';
 import { gitMarker } from './repo-path.js';
@@ -195,17 +195,44 @@ function cumulativeChanges(git, auditedAt, tip, net, introducedConfig) {
   return [...new Map(changes.map((change) => [JSON.stringify(change), change])).values()];
 }
 
+function predecessorLink(git, algorithm, path, oid, directories, files) {
+  const bytes = git(['cat-file', 'blob', oid]);
+  const actual = createHash(algorithm).update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+  const target = decoder.decode(bytes);
+  if (actual !== oid || !Buffer.from(target).equals(bytes) || /[\\:\x00-\x1f\x7f]/.test(target)) {
+    throw new Error('Invalid predecessor link bytes.');
+  }
+  const parts = target.split('/');
+  const leaf = parts.pop();
+  const directory = path.split('/').slice(0, -1);
+  for (const part of parts) {
+    // Check each component in the tree. Normalizing first would hide a
+    // missing directory or a link followed by a parent traversal.
+    if (part === '.') continue;
+    if (part === '..' && directory.length) {
+      directory.pop();
+    } else {
+      directory.push(part);
+      if (!part || !directories.has(directory.join('/'))) throw new Error('Invalid predecessor link directory.');
+    }
+  }
+  if (!files.has([...directory, leaf].join('/'))) throw new Error('Predecessor link needs a regular in-tree target.');
+  return { target, bytes };
+}
+
 export async function withPredecessorSnapshot(root, changeSet, inspect) {
   const git = gitRunner(root, true);
   const dir = mkdtempSync(join(tmpdir(), 'auspex-predecessor-'));
   try {
     const snapshot = realpathSync(dir);
     const files = new Set();
+    const directories = new Set();
+    const links = new Map();
     const edited = new Set(changeSet.changes.flatMap(({ path, from }) => from ? [path, from] : [path]));
     const algorithm = decoder.decode(git(['rev-parse', '--show-object-format'])).trim();
     const buffer = Buffer.alloc(64 * 1024);
-    for (const entry of paths(git(['ls-tree', '-r', '-z', '--full-tree', changeSet.refs.mergeBase]))) {
-      const match = /^(100644|100755) blob ([a-f0-9]+)\t([\s\S]+)$/.exec(entry);
+    for (const entry of paths(git(['ls-tree', '-r', '-t', '-z', '--full-tree', changeSet.refs.mergeBase]))) {
+      const match = /^(040000 tree|100644 blob|100755 blob|120000 blob) ([a-f0-9]+)\t([\s\S]+)$/.exec(entry);
       if (!match) throw new Error('Unsupported predecessor tree entry.');
       const [, mode, oid, path] = match;
       if (!isRepoPath(path) || /[\\:]|(?:^|\/)\.git(?:\/|$)/i.test(path) ||
@@ -214,9 +241,19 @@ export async function withPredecessorSnapshot(root, changeSet, inspect) {
         throw new Error('Invalid predecessor path.');
       }
       const target = resolve(snapshot, path);
-      mkdirSync(dirname(target), { recursive: true });
+      if (mode === '040000 tree') {
+        mkdirSync(target);
+        if (realpathSync(target) !== target) throw new Error('Invalid predecessor directory.');
+        directories.add(path);
+        continue;
+      }
+      if (mode === '120000 blob') {
+        if (edited.has(path)) throw new Error('Changed predecessor link.');
+        links.set(path, oid);
+        continue;
+      }
       if (edited.has(path)) {
-        writeFileSync(target, git(['cat-file', 'blob', oid]), { flag: 'wx', mode: Number.parseInt(mode, 8) & 0o777 });
+        writeFileSync(target, git(['cat-file', 'blob', oid]), { flag: 'wx', mode: Number.parseInt(mode.slice(0, 6), 8) & 0o777 });
       } else {
         const source = resolve(root, path);
         if (!lstatSync(source).isFile() || realpathSync(source) !== source) throw new Error('Invalid checkout file.');
@@ -227,7 +264,14 @@ export async function withPredecessorSnapshot(root, changeSet, inspect) {
       }
       files.add(path);
     }
-    return await inspect(snapshot, files);
+    const provenLinks = [...links].map(([path, oid]) => [path, predecessorLink(git, algorithm, path, oid, directories, files)]);
+    for (const [path, { target, bytes }] of provenLinks) {
+      const link = resolve(snapshot, path);
+      symlinkSync(target, link, 'file');
+      if (!readlinkSync(link, { encoding: 'buffer' }).equals(bytes)) throw new Error('Predecessor link differs from its Git blob.');
+    }
+    for (const path of links.keys()) files.add(path);
+    return await inspect(snapshot, files, new Set(links.keys()));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
