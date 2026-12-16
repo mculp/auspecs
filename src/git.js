@@ -1,9 +1,11 @@
 import { execFileSync } from 'node:child_process';
-import { closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { closeSync, constants, copyFileSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync,
+  readFileSync, readlinkSync, readSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { fingerprint, isRepoPath } from './planner.js';
-import { gitMarker } from './repo-path.js';
+import { gitMarker, scopeLinkAudit } from './repo-path.js';
 
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const conversionAttributes = new Set(['text', 'crlf', 'eol', 'ident', 'filter', 'working-tree-encoding']);
@@ -70,6 +72,34 @@ function diff(git, ...range) {
 
 function commit(git, ref) {
   return decoder.decode(git(['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`])).trim();
+}
+
+function commitConfigBlob(git, tip, path) {
+  return decoder.decode(git(['rev-parse', '--verify', '--end-of-options', `${tip}:${path}`])).trim();
+}
+
+function privateObjectPaths(root, git) {
+  const admin = join(root, '.git');
+  const objects = join(admin, 'objects');
+  try {
+    if (!lstatSync(admin, { throwIfNoEntry: false })?.isDirectory() ||
+        !lstatSync(objects, { throwIfNoEntry: false })?.isDirectory() || realpathSync(objects) !== objects) return;
+    const [dir, common, store, format, ...rest] = decoder.decode(git([
+      'rev-parse', '--path-format=absolute', '--absolute-git-dir', '--git-common-dir',
+      '--git-path', 'objects', '--show-object-format=storage',
+    ])).replace(/\n$/, '').split('\n');
+    if (dir !== admin || common !== admin || store !== objects || rest.length) return;
+    if (format !== 'sha1' && format !== 'sha256') return;
+    const digits = format === 'sha1' ? 40 : 64;
+    // Local clones share object payloads and Git's private indexes.
+    const loose = `[a-f0-9]{2}/[a-f0-9]{${digits - 2}}`;
+    const pack = `pack/pack-[a-f0-9]{${digits}}\\.(?:pack|idx|rev|bitmap|mtimes)`;
+    const splitGraph = `commit-graphs/(?:commit-graph-chain|graph-[a-f0-9]{${digits}}\\.graph)`;
+    const info = `info/(?:commit-graph|packs|${splitGraph})`;
+    return new RegExp(`^\\.git/objects/(?:${loose}|${pack}|pack/multi-pack-index|${info})$`);
+  } catch {
+    // Keep inspecting all regular files when Git's storage layout is unclear.
+  }
 }
 
 function uniqueMergeBase(git, base, head) {
@@ -174,9 +204,101 @@ function verifyAuditConfig(git, { auditedAt, head, configPath, tracked, changes,
   if (tracked.has(configPath) && parents.length === 1 && parents[0] === auditedAt && !others.length &&
       recorded?.status === 'A' && !recorded.special && !recorded.from) {
     auditChanges.splice(index, 1);
-    return;
+    return true;
   }
   issues.push({ code: 'scope-audit-drift', path: configPath, detail: auditedAt });
+}
+
+function cumulativeChanges(git, auditedAt, tip, net, introducedConfig) {
+  // Inspect each parent diff, including changes later reverted. Renames appear
+  // as deletions and additions so their old paths stay visible.
+  const history = parseDiff(git(['log', '--format=', '--full-history', '--diff-merges=separate', '--root',
+    '--raw', '-z', '--no-abbrev', '--no-renames', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none',
+    '--no-notes', '--no-show-signature', '--no-decorate', '--no-color', `${auditedAt}..${tip}`, '--']));
+  const changes = [...net, ...history].filter(({ path }) => path !== introducedConfig);
+  return [...new Map(changes.map((change) => [JSON.stringify(change), change])).values()];
+}
+
+function predecessorLink(git, algorithm, path, oid, directories, files) {
+  const bytes = git(['cat-file', 'blob', oid]);
+  const actual = createHash(algorithm).update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+  const target = decoder.decode(bytes);
+  if (actual !== oid || !Buffer.from(target).equals(bytes) || /[\\:\x00-\x1f\x7f]/.test(target)) {
+    throw new Error('Invalid predecessor link bytes.');
+  }
+  const parts = target.split('/');
+  const leaf = parts.pop();
+  const directory = path.split('/').slice(0, -1);
+  for (const part of parts) {
+    // Check each component in the tree. Normalizing first would hide a
+    // missing directory or a link followed by a parent traversal.
+    if (part === '.') continue;
+    if (part === '..' && directory.length) {
+      directory.pop();
+    } else {
+      directory.push(part);
+      if (!part || !directories.has(directory.join('/'))) throw new Error('Invalid predecessor link directory.');
+    }
+  }
+  if (!files.has([...directory, leaf].join('/'))) throw new Error('Predecessor link needs a regular in-tree target.');
+  return { target, bytes };
+}
+
+export async function withPredecessorSnapshot(root, changeSet, inspect) {
+  const git = gitRunner(root, true);
+  const dir = mkdtempSync(join(tmpdir(), 'auspex-predecessor-'));
+  try {
+    const snapshot = realpathSync(dir);
+    const files = new Set();
+    const directories = new Set();
+    const links = new Map();
+    const edited = new Set(changeSet.changes.flatMap(({ path, from }) => from ? [path, from] : [path]));
+    const algorithm = decoder.decode(git(['rev-parse', '--show-object-format'])).trim();
+    const buffer = Buffer.alloc(64 * 1024);
+    for (const entry of paths(git(['ls-tree', '-r', '-t', '-z', '--full-tree', changeSet.refs.mergeBase]))) {
+      const match = /^(040000 tree|100644 blob|100755 blob|120000 blob) ([a-f0-9]+)\t([\s\S]+)$/.exec(entry);
+      if (!match) throw new Error('Unsupported predecessor tree entry.');
+      const [, mode, oid, path] = match;
+      if (!isRepoPath(path) || /[\\:]|(?:^|\/)\.git(?:\/|$)/i.test(path) ||
+          (process.platform === 'win32' && path.split('/').some((part) =>
+            /[<>"|?*\x01-\x1f]|[ .]$|^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:[ .]|$)/i.test(part)))) {
+        throw new Error('Invalid predecessor path.');
+      }
+      const target = resolve(snapshot, path);
+      if (mode === '040000 tree') {
+        mkdirSync(target);
+        if (realpathSync(target) !== target) throw new Error('Invalid predecessor directory.');
+        directories.add(path);
+        continue;
+      }
+      if (mode === '120000 blob') {
+        if (edited.has(path)) throw new Error('Changed predecessor link.');
+        links.set(path, oid);
+        continue;
+      }
+      if (edited.has(path)) {
+        writeFileSync(target, git(['cat-file', 'blob', oid]), { flag: 'wx', mode: Number.parseInt(mode.slice(0, 6), 8) & 0o777 });
+      } else {
+        const source = resolve(root, path);
+        if (!lstatSync(source).isFile() || realpathSync(source) !== source) throw new Error('Invalid checkout file.');
+        copyFileSync(source, target, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+      }
+      if (realpathSync(target) !== target || rawBlobId(target, algorithm, buffer) !== oid) {
+        throw new Error('Predecessor file differs from its Git blob.');
+      }
+      files.add(path);
+    }
+    const provenLinks = [...links].map(([path, oid]) => [path, predecessorLink(git, algorithm, path, oid, directories, files)]);
+    for (const [path, { target, bytes }] of provenLinks) {
+      const link = resolve(snapshot, path);
+      symlinkSync(target, link, 'file');
+      if (!readlinkSync(link, { encoding: 'buffer' }).equals(bytes)) throw new Error('Predecessor link differs from its Git blob.');
+    }
+    for (const path of links.keys()) files.add(path);
+    return await inspect(snapshot, files, new Set(links.keys()));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 export function readChangeSet(root, {
@@ -283,7 +405,31 @@ export function readChangeSet(root, {
         git(['merge-base', '--is-ancestor', auditedAt, refs.head]);
         auditDiff = diff(git, auditedAt, refs.head);
         auditChanges.push(...parseDiff(auditDiff), ...workspaceChanges);
-        verifyAuditConfig(git, { auditedAt, head: refs.head, configPath, tracked, changes, auditChanges, issues });
+        const introduced = verifyAuditConfig(git, {
+          auditedAt, head: refs.head, configPath, tracked, changes, auditChanges, issues,
+        });
+        if (ci && !issues.length) {
+          const predecessor = refs.mergeBase;
+          git(['merge-base', '--is-ancestor', auditedAt, predecessor]);
+          const configBlob = configPath && tracked.get(configPath);
+          if (!configBlob || commitConfigBlob(git, predecessor, configPath) !== configBlob) {
+            issues.push({ code: 'scope-audit-drift', path: configPath ?? undefined, detail: auditedAt });
+          } else {
+            const introducedConfig = introduced ? configPath : undefined;
+            const headChanges = cumulativeChanges(git, auditedAt, refs.head, auditChanges, introducedConfig);
+            const historyPaths = new Set(headChanges.map(({ path }) => path));
+            if (changes.some(({ path, from }) => !historyPaths.has(path) || (from && !historyPaths.has(from)))) {
+              throw new Error('Event paths are missing from the scope history.');
+            }
+            const linkAudit = scopeLinkAudit(root, tracked, privateObjectPaths(root, git));
+            result.ciScope = {
+              head: headChanges,
+              predecessor: cumulativeChanges(git, auditedAt, predecessor,
+                parseDiff(diff(git, auditedAt, predecessor)), introducedConfig),
+              ...(linkAudit && { linkAudit }),
+            };
+          }
+        }
       } catch {
         issues.push({ code: 'scope-audit-unavailable', detail: auditedAt });
       }
@@ -312,6 +458,7 @@ export function readChangeSet(root, {
     result.digest = fingerprint([
       committed.toString('base64'), staged.toString('base64'), unstaged.toString('base64'),
       untracked, fileDigests, ...(auditDiff ? [auditDiff.toString('base64')] : []),
+      ...(result.ciScope ? [result.ciScope] : []),
     ]);
   } catch {
     issues.push({ code: 'incomplete-diff' });

@@ -1,10 +1,12 @@
 import { ancestor } from 'acorn-walk';
+import { lstatSync } from 'node:fs';
 import { isBuiltin } from 'node:module';
-import { posix, resolve } from 'node:path';
+import { join, posix, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { withPredecessorSnapshot } from './git.js';
 import { nodeImportGraph } from './node-graph.js';
-import { fingerprint, isRepoPath } from './planner.js';
-import { relativeGitPath, verifiedFile } from './repo-path.js';
+import { createPlan, fingerprint, isRepoPath } from './planner.js';
+import { relativeGitPath, scopeLinkAudit, verifiedFile } from './repo-path.js';
 
 const harmlessBuiltins = new Set(['assert', 'assert/strict', 'buffer', 'path', 'path/posix',
   'path/win32', 'test', 'url', 'util']);
@@ -64,24 +66,56 @@ function moduleUrl(node) {
     node.property.name === 'url' && node.object.type === 'MetaProperty' && node.object.meta.name === 'import';
 }
 
-function readTarget(node, root, file) {
+function readUrlArgument(node) {
   if (node?.type !== 'NewExpression' || node.callee.type !== 'Identifier' || node.callee.name !== 'URL' ||
       node.arguments.length !== 2 || !moduleUrl(node.arguments[1])) return null;
-  const relative = literal(node.arguments[0]);
+  return literal(node.arguments[0]);
+}
+
+function urlPath(relative, root, file) {
+  try {
+    return relativeGitPath(root, fileURLToPath(new URL(relative, pathToFileURL(resolve(root, file)))));
+  } catch {
+    return null;
+  }
+}
+
+function readTarget(relative, root, file) {
   if (!relative || !/^\.\.?\//.test(relative) || /[%#?\\]/.test(relative)) return null;
-  const target = relativeGitPath(root, fileURLToPath(new URL(relative, pathToFileURL(resolve(root, file)))));
+  const target = urlPath(relative, root, file);
   return scopePath(target) ? target : null;
+}
+
+function unresolvedReadPath(root, path) {
+  let current = root;
+  for (const part of path.split('/')) {
+    current = join(current, part);
+    let entry;
+    try {
+      entry = lstatSync(current, { throwIfNoEntry: false });
+    } catch {
+      return true;
+    }
+    if (entry?.isSymbolicLink()) return true;
+    if (!entry?.isDirectory()) return false;
+  }
+  return false;
 }
 
 // Scope v1 verifies ordinary ESM and literal repository reads. Other I/O
 // and loader behavior still have their full-suite route.
-function auditRuntime(ast, file, root, files) {
+function auditRuntime(ast, file, root, files, inspectLinks) {
   const reads = [];
   const issues = [];
-  const fail = (detail) => issues.push({ code: 'scope-unverified-runtime', path: file, detail });
+  const linkedReads = [];
+  const fail = (detail) => {
+    const issue = { code: 'scope-unverified-runtime', path: file, detail };
+    issues.push(issue);
+    return issue;
+  };
   if (ast.sourceType !== 'module') {
     fail('CommonJS');
-    return { reads, issues };
+    return { reads, issues, linkedReads };
   }
   const readBindings = new Set();
   for (const node of ast.body) {
@@ -127,21 +161,31 @@ function auditRuntime(ast, file, root, files) {
       if (runtimeNames.has(node.name)) fail(node.name);
       if (!readBindings.has(node.name)) return;
       const call = ancestors.at(-2);
-      const target = call.type === 'CallExpression' && call.callee === node && !call.optional
-        ? readTarget(call.arguments[0], root, file) : null;
+      const relative = call.type === 'CallExpression' && call.callee === node && !call.optional
+        ? readUrlArgument(call.arguments[0]) : null;
+      const target = readTarget(relative, root, file);
+      // Node accepts decorated file URLs our audit syntax rejects. Their
+      // decoded paths may disprove an audit, but cannot prove a read rule.
+      const hint = inspectLinks && relative !== null
+        ? target ?? urlPath(relative, root, file) : null;
+      const unresolved = hint && unresolvedReadPath(root, hint);
+      if (unresolved) {
+        linkedReads.push({ code: 'scope-unverified-read', path: hint, from: file });
+      }
       if (!target) {
-        fail(node.name);
-      } else if (!verifiedFile(root, target, files)) {
+        const issue = fail(node.name);
+        if (inspectLinks && relative !== null && !hint) linkedReads.push(issue);
+      } else if (unresolved || !verifiedFile(root, target, files)) {
         issues.push({ code: 'scope-unverified-read', path: target, from: file });
       } else {
         reads.push(target);
       }
     },
   });
-  return { reads, issues };
+  return { reads, issues, linkedReads };
 }
 
-export async function scopedImportGraph({ root, scope, changeSet, policy }) {
+export async function scopedImportGraph({ root, scope, changeSet, policy, inspectLinks = false }) {
   const { impacts, inventory, mappedChecks, version } = scope;
   const { files, changes, auditChanges } = changeSet;
   const issues = [];
@@ -167,7 +211,7 @@ export async function scopedImportGraph({ root, scope, changeSet, policy }) {
   const graph = await nodeImportGraph({
     root, checks: mappedChecks, files,
     sourceAudit(ast, file) {
-      const runtime = auditRuntime(ast, file, root, files);
+      const runtime = auditRuntime(ast, file, root, files, inspectLinks);
       issues.push(...runtime.issues);
       for (const path of runtime.reads) {
         if (!readRules.some(({ glob, readers }) => readers.includes(file) && posix.matchesGlob(path, glob))) {
@@ -186,9 +230,10 @@ export async function scopedImportGraph({ root, scope, changeSet, policy }) {
     const inventoryGraph = await nodeImportGraph({
       root, checks: inventory, files,
       sourceAudit(ast, file) {
-        const runtime = auditRuntime(ast, file, root, files);
+        const runtime = auditRuntime(ast, file, root, files, inspectLinks);
         potentialReads.push(...runtime.reads.filter((path) => touched.has(path)).map((path) => [file, path]));
         outsideScope.push(...runtime.issues);
+        issues.push(...runtime.linkedReads);
       },
     });
     potentialEdges.push(...inventoryGraph.edges);
@@ -199,4 +244,48 @@ export async function scopedImportGraph({ root, scope, changeSet, policy }) {
     }
   }
   return { version: `${version}/${graph.version}`, edges: graph.edges, issues, potentialEdges, potentialReads, outsideScope };
+}
+
+export async function ciScopedImportGraph({ root, scope, changeSet, checks, policy }) {
+  const { head, predecessor, linkAudit } = changeSet.ciScope;
+  async function prove(snapshot, files, changes, aliases, aliasIssues) {
+    if (aliasIssues.length) {
+      return { provider: { version: scope.version, edges: [], issues: [] }, issues: aliasIssues };
+    }
+    const cumulative = { ...changeSet, files, changes, auditChanges: changes };
+    const provider = await scopedImportGraph({
+      root: snapshot, scope, changeSet: cumulative, policy, inspectLinks: true,
+    });
+    const validation = createPlan({ changeSet: cumulative, checks, policy, scope, providers: [provider] });
+    const issues = [...validation.fallback];
+    // Opaque code can load a changed input through an unchanged aliased
+    // module. Comparing only direct link targets cannot rule out influence.
+    if (aliases.length && provider.outsideScope?.length) {
+      issues.push(...aliases.map(({ path, target }) =>
+        ({ code: 'scope-link-impact-unverified', path, detail: target ?? undefined })),
+        ...provider.outsideScope);
+    }
+    return { provider, issues };
+  }
+
+  // A gitlink also leads outside the tracked file set.
+  const headAliases = [...(linkAudit?.links ?? []), ...[...changeSet.gitlinks.keys()].map((path) => ({ path }))];
+  const result = await prove(root, changeSet.files, head, headAliases, linkAudit?.issues ?? []);
+  // An empty history means the predecessor has the audited tree apart from
+  // the verified config introduction. There is no predecessor drift to prove.
+  if (!result.issues.length && predecessor.length) {
+    try {
+      const proof = await withPredecessorSnapshot(root, changeSet, (snapshot, files) => {
+        const previous = scopeLinkAudit(snapshot, files);
+        // The snapshot omits the ignored overlay. Retain the live aliases
+        // when checking the predecessor's unresolved readers and imports.
+        return prove(snapshot, files, predecessor, [...headAliases, ...(previous?.links ?? [])],
+          previous?.issues ?? []);
+      });
+      result.issues.push(...proof.issues);
+    } catch {
+      result.issues.push({ code: 'scope-predecessor-unavailable', detail: changeSet.refs.mergeBase });
+    }
+  }
+  return result;
 }
