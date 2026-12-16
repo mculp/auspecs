@@ -323,6 +323,29 @@ function scopedCIFixture(t, configure = () => {}) {
   return { ...repo, audit, intro, plan, advance, alphaSource };
 }
 
+function assertSeededLinkedFailure(repo, reader, code, later) {
+  const predecessor = later ? repo.advance('lib.js', 'export const x = 2;') : repo.intro;
+  const stockBefore = runNodeTests(repo.root);
+  assert.equal(stockBefore.status, 0, stockBefore.stdout);
+  assert.match(stockBefore.stdout, /^# pass 5$/m);
+  assert.match(stockBefore.stdout, /^# skipped 0$/m);
+  repo.advance('beta.js', 'export const beta = 2;');
+  assert.equal(repo.git('status', '--porcelain'), '');
+  const plan = repo.plan(predecessor);
+  assertCIFallback(plan, code);
+  assert.equal(plan.refs.mergeBase, predecessor);
+  assert.ok(plan.selectedChecks.some(({ path }) => path === reader));
+  for (const paths of [undefined, plan.selectedChecks.map(({ path }) => path)]) {
+    const stock = runNodeTests(repo.root, paths);
+    assert.equal(stock.status, 1, stock.stdout);
+    assert.deepEqual([...stock.stdout.matchAll(/^not ok \d+ - (.+)$/gm)].map(([, path]) => path), [reader]);
+    assert.match(stock.stdout, /^# pass 4$/m);
+    assert.match(stock.stdout, /^# fail 1$/m);
+    assert.match(stock.stdout, /^# skipped 0$/m);
+  }
+  return plan;
+}
+
 test('CI proves both cumulative scopes and keeps the genuine second-push selection', (t) => {
   const repo = scopedCIFixture(t);
   assert.equal(runNodeTests(repo.root).status, 0);
@@ -353,9 +376,14 @@ test('CI proves both cumulative scopes and keeps the genuine second-push selecti
 test('CI preserves an unrelated unchanged link to a regular predecessor file', async (t) => {
   const linkPath = 'links/asset-link';
   const linkText = '../assets/blue.json';
-  const repo = scopedCIFixture(t, ({ root }) => {
+  const repo = scopedCIFixture(t, ({ root, config }) => {
     mkdirSync(join(root, 'links'));
     symlinkSync(linkText, join(root, linkPath));
+    rmSync(join(root, 'legacy.cjs'));
+    rmSync(join(root, 'legacy.test.cjs'));
+    const inventory = JSON.parse(readFileSync(config, 'utf8'));
+    inventory.checks = inventory.checks.filter(({ id }) => id !== 'legacy');
+    writeFileSync(config, JSON.stringify(inventory));
   });
   const first = repo.advance('lib.js', 'export const x = 2;');
   assert.equal(runNodeTests(repo.root).status, 0);
@@ -409,28 +437,95 @@ for (const [label, alias, request, later, code, namespace] of [
       inventory.checks.push({ id: 'linked-reader', path: reader });
       writeFileSync(config, JSON.stringify(inventory));
     });
-    const predecessor = later ? repo.advance('lib.js', 'export const x = 2;') : repo.intro;
-    const stockBefore = runNodeTests(repo.root);
-    assert.equal(stockBefore.status, 0, stockBefore.stdout);
-    assert.match(stockBefore.stdout, /^# pass 5$/m);
-    assert.match(stockBefore.stdout, /^# skipped 0$/m);
-    repo.advance('beta.js', 'export const beta = 2;');
-    const plan = repo.plan(predecessor);
-    assertCIFallback(plan, code);
-    assert.equal(plan.refs.mergeBase, predecessor);
-    assert.ok(plan.selectedChecks.some(({ path }) => path === reader));
+    const plan = assertSeededLinkedFailure(repo, reader, code, later);
     assert.ok(plan.fallback.some((reason) => reason.code === code && (code === 'scope-unverified-read'
       ? reason.path === alias && reason.from === reader : reason.path === reader)));
-    for (const paths of [undefined, plan.selectedChecks.map(({ path }) => path)]) {
-      const stock = runNodeTests(repo.root, paths);
-      assert.equal(stock.status, 1, stock.stdout);
-      assert.match(stock.stdout, /^not ok \d+ - linked-reader\.test\.js$/m);
-      assert.match(stock.stdout, /^# pass 4$/m);
-      assert.match(stock.stdout, /^# fail 1$/m);
-      assert.match(stock.stdout, /^# skipped 0$/m);
-    }
   });
 }
+
+const betaAssertion = "assert.match(readFileSync(path, 'utf8'), /beta = 1;/);\n";
+const esmAssert = "import assert from 'node:assert/strict';\n";
+for (const [label, alias, ignored, commonJS, later, code, source, target = 'beta.js'] of [
+  ['encoded static import', 'asset link.js', false, false, true, 'resolution-failure',
+    "import { beta } from './asset%20link.js';\nassert.equal(beta, 1);\n"],
+  ['fragment static import', 'asset-link.js', false, false, true, 'opaque-external-dependency',
+    "import { beta } from './asset-link.js#raw';\nassert.equal(beta, 1);\n"],
+  ['encoded static import through an unchanged bridge', 'asset link.js', false, false, true,
+    'resolution-failure', "import { beta } from './asset%20link.js';\nassert.equal(beta, 1);\n", 'bridge.js'],
+  ['computed URL through an ignored alias', 'ignored.txt', true, false, true, 'scope-unverified-runtime',
+    "import { readFileSync } from 'node:fs';\nconst alias = './ignored.txt';\n" +
+    "const path = new URL(alias, import.meta.url);\n" + betaAssertion],
+  ['namespace read inside an ignored subtree on the first push', 'node_modules/.bin/fixture.txt',
+    true, false, false, 'scope-unverified-runtime',
+    "import * as fs from 'node:fs';\n" +
+    "assert.match(fs.readFileSync(new URL('./node_modules/.bin/fixture.txt', import.meta.url), 'utf8'), /beta = 1;/);\n"],
+  ['CommonJS read through a tracked alias', 'asset-link.js', false, true, true, 'scope-unverified-runtime',
+    "const assert = require('node:assert/strict');\nconst { readFileSync } = require('node:fs');\n" +
+    "const path = require('node:path').join(__dirname, 'asset-link.js');\n" + betaAssertion],
+]) {
+  test(`CI promotes unresolved influence for a seeded ${label}`, (t) => {
+    const reader = commonJS ? 'linked-reader.test.cjs' : 'linked-reader.test.js';
+    const repo = scopedCIFixture(t, ({ root, write, config }) => {
+      mkdirSync(dirname(join(root, alias)), { recursive: true });
+      if (alias.includes('/')) write('.gitignore', '/node_modules/\n');
+      symlinkSync(alias.includes('/') ? `../../${target}` : target, join(root, alias));
+      if (target === 'bridge.js') write(target, "export { beta } from './beta.js';\n");
+      write(reader, (commonJS ? '' : esmAssert) + source);
+      const inventory = JSON.parse(readFileSync(config, 'utf8'));
+      inventory.checks.push({ id: 'linked-reader', path: reader });
+      writeFileSync(config, JSON.stringify(inventory));
+    });
+    const tree = repo.git('ls-tree', 'HEAD', '--', alias);
+    if (ignored) {
+      assert.equal(tree, '');
+      assert.equal(repo.git('check-ignore', alias), alias);
+    } else {
+      assert.match(tree, /^120000 blob /);
+    }
+    const plan = assertSeededLinkedFailure(repo, reader, code, later);
+    assert.ok(plan.fallback.some((reason) => reason.code === code && reason.path === reader));
+    assert.ok(plan.fallback.some((reason) => reason.code === 'scope-link-impact-unverified' &&
+      reason.path === alias && reason.detail === target));
+  });
+}
+
+test('CI cannot prove an alias into ignored package content', (t) => {
+  const repo = scopedCIFixture(t, ({ root, write }) => {
+    write('.gitignore', '/node_modules/\n');
+    write('node_modules/pkg/run.js', 'export {};\n');
+    mkdirSync(join(root, 'node_modules/.bin'));
+    symlinkSync('../pkg/run.js', join(root, 'node_modules/.bin/run'));
+  });
+  assert.equal(repo.git('status', '--porcelain'), '');
+  assert.equal(runNodeTests(repo.root).status, 0);
+  repo.advance('beta.js', 'export const beta = 2;');
+  const plan = repo.plan(repo.intro);
+  assertCIFallback(plan, 'scope-link-unverified');
+  assert.ok(plan.fallback.some(({ code, path, detail }) => code === 'scope-link-unverified' &&
+    path === 'node_modules/.bin/run' && detail === 'node_modules/pkg/run.js'));
+});
+
+test('CI checks the predecessor inventory with live ignored aliases in view', (t) => {
+  const repo = scopedCIFixture(t, ({ root, write, config }) => {
+    rmSync(join(root, 'legacy.cjs'));
+    rmSync(join(root, 'legacy.test.cjs'));
+    write('.gitignore', '/ignored-link.js\n');
+    write('stable.js', 'export const stable = true;\n');
+    write('extra.test.js', "import './ignored-link.js';\n");
+    symlinkSync('stable.js', join(root, 'ignored-link.js'));
+    const inventory = JSON.parse(readFileSync(config, 'utf8'));
+    inventory.checks = inventory.checks.filter(({ id }) => id !== 'legacy');
+    inventory.checks.push({ id: 'extra', path: 'extra.test.js' });
+    writeFileSync(config, JSON.stringify(inventory));
+  });
+  const first = repo.advance('lib.js', 'export const x = 2;');
+  assert.equal(runNodeTests(repo.root).status, 0);
+  assert.equal(repo.plan(repo.intro).mode, 'selected');
+  repo.advance('beta.js', 'export const beta = 2;');
+  const plan = repo.plan(first);
+  assertCIFallback(plan, 'scope-link-impact-unverified');
+  assert.ok(plan.fallback.some(({ code, path }) => code === 'resolution-failure' && path === 'extra.test.js'));
+});
 
 test('CI retains an undeclared import impact through an unchanged link', (t) => {
   const repo = scopedCIFixture(t, ({ root, write }) => {
@@ -463,8 +558,8 @@ for (const [label, target] of [
     const first = repo.advance('lib.js', 'export const x = 2;');
     repo.advance('beta.js', 'export const beta = 2;');
     const plan = repo.plan(first);
-    assertCIFallback(plan, 'scope-predecessor-unavailable');
-    assert.deepEqual(plan.fallback, [{ code: 'scope-predecessor-unavailable', detail: first }]);
+    assertCIFallback(plan, 'scope-link-unverified');
+    assert.deepEqual(plan.fallback, [{ code: 'scope-link-unverified', path: 'asset-link' }]);
   });
 }
 

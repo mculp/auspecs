@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { fingerprint, isRepoPath } from './planner.js';
-import { gitMarker } from './repo-path.js';
+import { gitMarker, scopeLinkAudit } from './repo-path.js';
 
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const conversionAttributes = new Set(['text', 'crlf', 'eol', 'ident', 'filter', 'working-tree-encoding']);
@@ -297,7 +297,6 @@ export function readChangeSet(root, {
   const issues = [];
   const changes = [];
   const files = new Set();
-  let hasSymlinks = false;
   const gitlinks = new Map();
   const auditChanges = [];
   const result = { refs, changes, issues, digest: null, files, gitlinks,
@@ -337,7 +336,6 @@ export function readChangeSet(root, {
       if (/^[a-zS]$/.test(tag)) issues.push({ code: 'incomplete-index', path });
       if (stage === '0' && ['100644', '100755'].includes(mode)) tracked.set(path, oid);
       if (stage === '0' && mode === '160000') gitlinks.set(path, oid);
-      if (mode === '120000') hasSymlinks = true;
       // Git can materialize a symlink as a file containing the link target.
       if (verifyCheckout && stage === '0' && mode === '120000' &&
           lstatSync(resolve(root, path), { throwIfNoEntry: false })?.isFile()) {
@@ -399,11 +397,12 @@ export function readChangeSet(root, {
             if (changes.some(({ path, from }) => !historyPaths.has(path) || (from && !historyPaths.has(from)))) {
               throw new Error('Event paths are missing from the scope history.');
             }
+            const linkAudit = scopeLinkAudit(root, tracked);
             result.ciScope = {
               head: headChanges,
               predecessor: cumulativeChanges(git, auditedAt, predecessor,
                 parseDiff(diff(git, auditedAt, predecessor)), introducedConfig),
-              ...(hasSymlinks || gitlinks.size ? { mayHaveLinks: true } : {}),
+              ...(linkAudit && { linkAudit }),
             };
           }
         }
