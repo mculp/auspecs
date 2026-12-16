@@ -3,6 +3,7 @@ import { closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync, real
 import { resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { fingerprint, isRepoPath } from './planner.js';
+import { gitMarker } from './repo-path.js';
 
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const conversionAttributes = new Set(['text', 'crlf', 'eol', 'ident', 'filter', 'working-tree-encoding']);
@@ -28,8 +29,8 @@ function paths(output) {
   return value.slice(0, -1).split('\0');
 }
 
-function* indexEntries(root, ...pathspecs) {
-  for (const entry of paths(git(root, 'ls-files', '-v', '--stage', '-z', '--', ...pathspecs))) {
+function* indexEntries(root) {
+  for (const entry of paths(git(root, 'ls-files', '-v', '--stage', '-z', '--'))) {
     const record = /^([a-z]) (\d{6}) ([0-9a-f]+) ([0-3])\t([\s\S]*)$/i.exec(entry);
     if (!record) throw new Error('Unexpected index record.');
     if (!isRepoPath(record[5])) throw new Error('Unexpected index path.');
@@ -69,22 +70,19 @@ function commit(root, ref) {
   return decoder.decode(git(root, 'rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`)).trim();
 }
 
-export function submoduleCheckoutIssues(parent, path, pinned) {
-  if (!isRepoPath(path)) return null;
-  const root = resolve(parent, path);
+export function readSubmoduleCheckout(root, oid, pinned) {
   try {
-    const marker = lstatSync(resolve(root, '.git'));
-    if (!marker.isFile() && !marker.isDirectory()) return null;
-    for (const [tag, mode, oid, stage, trackedPath] of indexEntries(parent, `:(literal)${path}`)) {
-      if (trackedPath !== path || mode !== '160000' || stage !== '0' || /^[a-zS]$/.test(tag)) continue;
-      if (repositoryRoot(root) !== root) return null;
-      const { refs, issues } = readChangeSet(root, {
-        base: oid, at: pinned ? oid : undefined, verifyWorktree: true, sameCommitCheckout: true,
-      });
-      return refs.head === oid && !issues.some(({ code }) => code === 'snapshot-not-checked-out') ? issues : null;
+    if (!lstatSync(root).isDirectory() || realpathSync(root) !== root) return null;
+    const marker = gitMarker(root);
+    if (!marker || repositoryRoot(root) !== root) return null;
+    const { refs, issues, gitlinks } = readChangeSet(root, {
+      base: oid, at: pinned ? oid : undefined, verifyWorktree: true, sameCommitCheckout: true,
+    });
+    if (refs.head === oid && !issues.some(({ code }) => code === 'snapshot-not-checked-out')) {
+      return { marker, issues, gitlinks };
     }
   } catch {
-    // An unreadable marker or parent index cannot identify an initialized submodule.
+    // An unavailable worktree or unreadable marker cannot identify an initialized submodule.
   }
   return null;
 }
@@ -170,6 +168,7 @@ export function readChangeSet(root, {
   const issues = [];
   const changes = [];
   const files = new Set();
+  const gitlinks = new Map();
   let digest = null;
   const auditChanges = [];
   const scopedWorktree = at === undefined && auditedAt !== undefined;
@@ -193,6 +192,7 @@ export function readChangeSet(root, {
     for (const [tag, mode, oid, stage, path] of indexEntries(root)) {
       if (/^[a-zS]$/.test(tag)) issues.push({ code: 'incomplete-index', path });
       if (stage === '0' && ['100644', '100755'].includes(mode)) tracked.set(path, oid);
+      if (stage === '0' && mode === '160000') gitlinks.set(path, oid);
       // Git can materialize a symlink as a file containing the link target.
       if (verifyCheckout && stage === '0' && mode === '120000' &&
           lstatSync(resolve(root, path), { throwIfNoEntry: false })?.isFile()) {
@@ -271,5 +271,5 @@ export function readChangeSet(root, {
   } catch {
     issues.push({ code: 'incomplete-diff' });
   }
-  return { refs, changes, issues, digest, files, ...(auditedAt !== undefined && { auditChanges }) };
+  return { refs, changes, issues, digest, files, gitlinks, ...(auditedAt !== undefined && { auditChanges }) };
 }

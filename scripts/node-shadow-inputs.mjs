@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
-import { isAbsolute, parse, relative as relativePath, resolve, sep } from 'node:path';
-import { readChangeSet, submoduleCheckoutIssues } from '../src/git.js';
-import { relativeGitPath } from '../src/repo-path.js';
+import { basename, isAbsolute, parse, relative as relativePath, resolve, sep } from 'node:path';
+import { readChangeSet, readSubmoduleCheckout } from '../src/git.js';
+import { gitMarker, isGitMarkerName, relativeGitPath } from '../src/repo-path.js';
 
 export function stockSettings(root, env, execArgv) {
   const issues = [];
@@ -86,6 +86,7 @@ export function snapshot(root, configPath, at) {
   const contents = createHash('sha256');
   const metadata = createHash('sha256');
   const inventory = new Map();
+  const submoduleMarkers = new Map();
   contents.update(JSON.stringify([changeSet.refs.head, changeSet.digest]));
   const recordMetadata = (path, stat) => {
     metadata.update(JSON.stringify([path, [stat.dev, stat.ino, stat.mode, stat.size,
@@ -93,9 +94,30 @@ export function snapshot(root, configPath, at) {
   };
   let ignoredCount = 0;
 
-  function walk(path, repository) {
+  function checkSubmodules(repository, prefix, gitlinks) {
+    for (const [modulePath, oid] of gitlinks) {
+      const path = prefix ? `${prefix}/${modulePath}` : modulePath;
+      const actual = resolve(repository, modulePath);
+      if (relativeGitPath(repository, actual) !== modulePath || modulePath.split('/').some(isGitMarkerName)) {
+        issues.push({ code: 'unverified-submodule-checkout', path });
+        continue;
+      }
+      const checkout = readSubmoduleCheckout(actual, oid, at !== undefined);
+      if (!checkout) {
+        if (at !== undefined) issues.push({ code: 'unverified-submodule-checkout', path });
+        continue;
+      }
+      submoduleMarkers.set(path, checkout.marker);
+      for (const issue of checkout.issues) {
+        issues.push({ ...issue, path: issue.path ? `${path}/${issue.path}` : path });
+      }
+      checkSubmodules(actual, path, checkout.gitlinks);
+    }
+  }
+
+  function walk(path) {
     const actual = resolve(root, path);
-    if (path && !relativeGitPath(root, actual)) {
+    if (path && (!relativeGitPath(root, actual) || isGitMarkerName(basename(actual)))) {
       issues.push({ code: 'unverified-input-path', path });
       inventory.set(path, { kind: 'unsupported' });
       return;
@@ -104,20 +126,12 @@ export function snapshot(root, configPath, at) {
     recordMetadata(path, stat);
     if (stat.isDirectory()) {
       const entries = readdirSync(actual);
-      if (path && entries.includes('.git')) {
-        const submoduleIssues = submoduleCheckoutIssues(repository, relativeGitPath(repository, actual), at !== undefined);
-        if (submoduleIssues) {
-          for (const issue of submoduleIssues) {
-            issues.push({ ...issue, path: issue.path ? `${path}/${issue.path}` : path });
-          }
-          repository = actual;
-        }
-      }
-      const names = entries.filter((name) => actual !== repository || name !== '.git').sort();
+      const marker = path ? submoduleMarkers.get(path) : gitMarker(actual, entries) ?? '.git';
+      const names = entries.filter((name) => name !== marker).sort();
       const children = names.map((name) => path ? `${path}/${name}` : name);
       inventory.set(path, { kind: 'directory', children });
       contents.update(JSON.stringify([path, 'directory', String(stat.mode), names]));
-      for (const child of children) walk(child, repository);
+      for (const child of children) walk(child);
     } else if (stat.isSymbolicLink()) {
       const target = readlinkSync(actual);
       inventory.set(path, { kind: 'link', target });
@@ -137,7 +151,8 @@ export function snapshot(root, configPath, at) {
   }
 
   try {
-    walk('', resolve(root));
+    checkSubmodules(resolve(root), '', changeSet.gitlinks);
+    walk('');
     const targets = new Map();
     for (const [path, entry] of inventory) {
       if (entry.kind !== 'link') continue;

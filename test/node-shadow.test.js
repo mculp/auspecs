@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, posix, win32 } from 'node:path';
 import test from 'node:test';
@@ -67,7 +67,7 @@ describe('same', () => { it('duplicate', () => {}); });
     assert.ok(execution.stdout, execution.stderr);
     return { exit: execution.status, result: JSON.parse(execution.stdout) };
   }
-  return { dir, root: realpathSync(root), git, write, runWith, run: (...args) => runWith({}, ...args) };
+  return { dir, root: realpathSync(root), config, git, write, runWith, run: (...args) => runWith({}, ...args) };
 }
 
 test('shadow records matched and missed failures with evidence, skips and stable Node identities', { skip: !node22 }, (t) => {
@@ -462,6 +462,96 @@ function addSubmodule({ dir, git }, files = {}) {
   git('commit', '-qam', 'pin submodule');
 }
 
+test('pinned stock checks every required gitlink in a clean clone, including nested gitlinks', { skip: !node22 }, (t) => {
+  const middle = fixture(t);
+  addSubmodule(middle, { 'test/codec.test.cjs': `const test = require('node:test');
+test('pinned codec fails', () => { throw new Error('pinned failure'); });` });
+  const parent = fixture(t);
+  const { dir, config, git } = parent;
+  addSubmodule(parent);
+  git('-c', 'protocol.file.allow=always', 'submodule', 'add', '--', middle.root, 'vendor/middle');
+  git('commit', '-qam', 'pin middle repository');
+  const at = git('rev-parse', 'HEAD');
+  const clone = join(dir, 'clone');
+  git('clone', '--no-recurse-submodules', parent.root, clone);
+  const path = realpathSync(clone);
+  const nested = 'vendor/middle/vendor/shared';
+  const inClone = (...args) => git('-C', clone, ...args);
+  function run(...args) {
+    const execution = spawnSync(process.execPath, [cli, '--root', path, '--config', config, '--base', 'HEAD',
+      '--retries', '0', ...args], { cwd: path, encoding: 'utf8', env: cleanEnv });
+    assert.ok(execution.stdout, execution.stderr);
+    return { exit: execution.status, result: JSON.parse(execution.stdout) };
+  }
+  const expectedIssues = (...paths) => paths.map((path) => ({ code: 'unverified-submodule-checkout', path }));
+  function rejects(...paths) {
+    const { exit, result } = run('--at', at);
+    assert.equal(exit, 2);
+    assert.deepEqual(result.authority, { exit: null, verified: false });
+    assert.deepEqual(result.full, []);
+    assert.deepEqual(result.checkout.issues, expectedIssues(...paths));
+  }
+
+  assert.equal(inClone('rev-parse', 'HEAD'), at);
+  assert.equal(inClone('status', '--porcelain', '--ignore-submodules=none'), '');
+  assert.equal(existsSync(join(clone, 'vendor/shared/.git')), false);
+  assert.equal(existsSync(join(clone, 'vendor/middle/.git')), false);
+  const worktree = run();
+  assert.equal(worktree.exit, 0);
+  assert.deepEqual(worktree.result.authority, { exit: 0, verified: true });
+  rejects('vendor/middle', 'vendor/shared');
+
+  rmSync(join(clone, 'vendor/shared'), { recursive: true, force: true });
+  assert.ok(snapshot(path, config, at).issues.some(({ code, path }) =>
+    code === 'unverified-submodule-checkout' && path === 'vendor/shared'));
+
+  inClone('-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', '--', 'vendor/middle', 'vendor/shared');
+  assert.equal(inClone('status', '--porcelain', '--ignore-submodules=none'), '');
+  assert.equal(existsSync(join(clone, nested, '.git')), false);
+  rejects(nested);
+
+  inClone('-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', '--recursive');
+  assert.equal(inClone('status', '--porcelain', '--ignore-submodules=none'), '');
+  const complete = run('--at', at);
+  assert.equal(complete.exit, 1);
+  assert.deepEqual(complete.result.authority, { exit: 1, verified: true });
+  assert.ok(complete.result.full[0].files.includes(`${nested}/test/codec.test.cjs`));
+});
+
+test('a case-folded marker preserves checkout validation at a verified submodule root', { skip: !node22 }, (t) => {
+  const parent = fixture(t);
+  const { root, config, git } = parent;
+  addSubmodule(parent);
+  const at = git('rev-parse', 'HEAD');
+  const module = join(root, 'vendor/shared');
+  const before = snapshot(root, config, at);
+  assert.deepEqual(before.issues, []);
+
+  const marker = join(module, '.git');
+  const temporary = join(module, 'git-marker');
+  renameSync(marker, temporary);
+  renameSync(temporary, join(module, '.GIT'));
+  assert.ok(readdirSync(module).includes('.GIT'));
+  const after = snapshot(root, config, at);
+  if (!existsSync(marker)) {
+    assert.ok(after.issues.some(({ code, path }) =>
+      code === 'unverified-submodule-checkout' && path === 'vendor/shared'));
+    return;
+  }
+  assert.equal(realpathSync(git('-C', module, 'rev-parse', '--show-toplevel')), module);
+  assert.deepEqual(after.issues, []);
+  assert.equal(after.digest, before.digest);
+  assert.equal(after.ignoredCount, before.ignoredCount);
+  const link = join(module, 'local.txt');
+  symlinkSync('.GIT', link, 'file');
+  assert.deepEqual(snapshot(root, config, at).issues,
+    [{ code: 'unverified-input-link', path: 'vendor/shared/local.txt' }]);
+  rmSync(link);
+  git('-C', module, 'config', 'core.fileMode', 'false');
+  assert.deepEqual(snapshot(root, config, at).issues,
+    [{ code: 'relaxed-git-stat', detail: 'core.fileMode', path: 'vendor/shared' }]);
+});
+
 test('pinned stock rejects a sparse submodule that omits a committed test', { skip: !node22 }, (t) => {
   const parent = fixture(t);
   const { root, git, run } = parent;
@@ -598,6 +688,9 @@ test('stock rejects unverified submodule markers and links to excluded metadata'
 
   write('vendor/shared/nested/.git', 'arbitrary nested marker');
   rejects('unverified-input-path', 'vendor/shared/nested/.git');
+  rmSync(join(root, 'vendor/shared/nested'), { recursive: true });
+  write('vendor/shared/nested/.GIT', 'arbitrary case-folded marker');
+  rejects('unverified-input-path', 'vendor/shared/nested/.GIT');
   rmSync(join(root, 'vendor/shared/nested'), { recursive: true });
 
   const marker = join(root, 'vendor/shared/.git');
