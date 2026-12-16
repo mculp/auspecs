@@ -33,6 +33,7 @@ By default the CLI uses the merge base with `origin/main` and includes committed
 The Node provider follows static imports and re-exports, literal dynamic imports, and direct literal CommonJS calls. It checks local targets and workspace links with Node's default resolvers. Ordinary Node built-ins need no local edge. Loading or re-exporting the `module` or `process` built-in triggers a full-suite plan, as do opaque installed packages, indirect loader access, and Node startup settings such as `NODE_OPTIONS`. The inventory owner supplies read rules for filesystem reads, assets, and shared configuration, and full-suite rules for generated dependencies and repository-specific setup. Run `npm test` to verify the planner and CLI.
 
 - [Design](docs/design.md)
+- [Providers and policy](docs/providers.md)
 - [Validation](docs/validation.md)
 - [CI planning and minute replay](docs/ci.md)
 - [Roadmap](docs/roadmap.md)

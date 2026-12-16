@@ -16,7 +16,9 @@ Also fall back to the full suite on unmapped changes or reads, parse or resoluti
 
 ## Providers and output
 
-Providers supply an import graph, explicit read rules for data and assets, and shared configuration dependencies. Select changed tests and their transitive reverse import and re-export closure, plus audited manual edges and smoke checks.
+Providers supply dependency edges. Policy supplies read rules for data and assets and can require the full suite for shared inputs. The planner selects changed checks, checks that depend on changed paths, and always-run checks.
+
+The [provider and policy interface](providers.md) also accepts dependency edges from an external selector.
 
 `--dry` gives people a sorted plan with reasons. `--json` gives machines the refs, fingerprint, check IDs, paths, reasons, and fallback cause.
 

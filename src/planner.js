@@ -134,22 +134,51 @@ function reachChecks(start, reverse, checksByPath) {
   return found;
 }
 
-// Each provider can supply repository-relative [reader, dependency] edges and
-// must report gaps in its analysis in issues.
+function isProviderResult(provider) {
+  if (!provider || typeof provider.version !== 'string' || !provider.version.trim() ||
+      !Array.isArray(provider.edges) || !Array.isArray(provider.issues)) return false;
+
+  for (const edge of provider.edges) {
+    if (!Array.isArray(edge) || edge.length !== 2 || !isRepoPath(edge[0]) || !isRepoPath(edge[1])) {
+      return false;
+    }
+  }
+  for (const issue of provider.issues) {
+    if (!issue || typeof issue.code !== 'string' || !issue.code.trim() ||
+        (issue.path !== undefined && !isRepoPath(issue.path)) ||
+        (issue.from !== undefined && !isRepoPath(issue.from)) ||
+        (issue.detail !== undefined && typeof issue.detail !== 'string')) return false;
+    for (const paths of [issue.via, issue.checks]) {
+      if (paths !== undefined && (!Array.isArray(paths) || !paths.every(isRepoPath))) return false;
+    }
+  }
+  return true;
+}
+
 export function createPlan({ changeSet, checks, providers, policy = {}, scope }) {
   const { inventory, rules, fullSuiteOn } = normalizeConfig(checks, policy);
   const { changes, refs, issues, digest } = changeSet;
   const fallback = [...issues, ...changeReasons(changes, fullSuiteOn)];
+  if (!Array.isArray(providers)) {
+    fallback.push({ code: 'invalid-provider' });
+    providers = [];
+  }
   if (!providers.length && !fallback.length) fallback.push({ code: 'missing-provider' });
+  const validProviders = [];
   const edges = [];
   for (const provider of providers) {
-    edges.push(...provider.edges);
-    fallback.push(...provider.issues);
+    if (!isProviderResult(provider)) {
+      fallback.push({ code: 'invalid-provider' });
+      continue;
+    }
+    validProviders.push(provider);
+    for (const edge of provider.edges) edges.push(edge);
+    for (const issue of provider.issues) fallback.push(issue);
   }
 
   const reverse = reverseEdges(edges);
-  const potentialReverse = scope && reverseEdges(providers.flatMap(({ potentialEdges = [] }) => potentialEdges));
-  const readCandidates = scope && reverseEdges(providers.flatMap(({ potentialReads = [] }) => potentialReads));
+  const potentialReverse = scope && reverseEdges(validProviders.flatMap(({ potentialEdges = [] }) => potentialEdges));
+  const readCandidates = scope && reverseEdges(validProviders.flatMap(({ potentialReads = [] }) => potentialReads));
   const alwaysPaths = new Set(inventory.filter(({ always }) => always).map(({ path }) => path));
   const checksByPath = new Map();
   const selected = new Map();
@@ -214,7 +243,7 @@ export function createPlan({ changeSet, checks, providers, policy = {}, scope })
   const scopedAudit = scope && {
     version: 1,
     auditedAt: scope.auditedAt,
-    outsideScope: sortedReasons(providers.flatMap(({ outsideScope = [] }) => outsideScope).map((reason) => {
+    outsideScope: sortedReasons(validProviders.flatMap(({ outsideScope = [] }) => outsideScope).map((reason) => {
       const matches = reachChecks(reason.from ?? reason.path, potentialReverse, checksByPath);
       return { ...reason, checks: [...new Set(matches.map(([check]) => check.path))].sort() };
     })),
@@ -224,7 +253,7 @@ export function createPlan({ changeSet, checks, providers, policy = {}, scope })
     refs: Object.fromEntries(Object.entries(refs).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)),
     fingerprint: fingerprint([
       1, refs, digest, process.version, inventory, rules, fullSuiteOn,
-      providers.map(({ version }) => version).sort(), edges.map((edge) => JSON.stringify(edge)).sort(),
+      validProviders.map(({ version }) => version).sort(), edges.map((edge) => JSON.stringify(edge)).sort(),
       selectedChecks, causes, ...(scopedAudit ? [scopedAudit] : []),
     ]),
     mode: causes.length ? 'full' : 'selected',
