@@ -11,7 +11,12 @@ const conversionAttributes = new Set(['text', 'crlf', 'eol', 'ident', 'filter', 
 function gitRunner(root, offline = false) {
   return (args, input) => execFileSync('git', ['--no-replace-objects', '-c', 'core.fsmonitor=false', ...args], {
     cwd: root,
-    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', ...(offline && { GIT_NO_LAZY_FETCH: '1' }) },
+    env: {
+      ...process.env,
+      GIT_OPTIONAL_LOCKS: '0',
+      // Older Git can ignore GIT_NO_LAZY_FETCH. Block its fetch transports too.
+      ...(offline && { GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '' }),
+    },
     stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
     input,
     maxBuffer: 64 * 1024 * 1024,

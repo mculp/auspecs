@@ -212,25 +212,24 @@ test('CI keeps promisor objects offline while local and pinned plans honor Git s
   const environment = { ...process.env, GIT_ALLOW_PROTOCOL: 'file' };
   delete environment.GIT_NO_LAZY_FETCH;
   const dir = dirname(config);
-  for (const [lane, flags, noLazyFetch, selected] of [
-    ['worktree', ['--base', before], undefined, true],
-    ['pinned', ['--base', before, '--at', head], undefined, true],
-    ['caller-offline', ['--base', before, '--at', head], '1', false],
-    ['ci', ['--ci-event', eventPath, '--ci-context', contextPath], '0', false],
+  for (const [lane, flags, gitEnvironment, selected] of [
+    ['worktree', ['--base', before], {}, true],
+    ['pinned', ['--base', before, '--at', head], {}, true],
+    ['caller-offline', ['--base', before, '--at', head], { GIT_ALLOW_PROTOCOL: '' }, false],
+    ['ci', ['--ci-event', eventPath, '--ci-context', contextPath], { GIT_NO_LAZY_FETCH: '0' }, false],
   ]) {
     const clone = join(dir, lane);
     execFileSync('git', ['clone', '--quiet', '--no-checkout', '--filter=tree:0', pathToFileURL(root).href, clone],
       { env: environment });
     execFileSync('git', ['-C', clone, 'checkout', '--quiet', '--detach', head], { env: environment });
     const hasBaseTree = () => spawnSync('git', ['-C', clone, 'cat-file', '-e', `${before}^{tree}`], {
-      env: { ...environment, GIT_NO_LAZY_FETCH: '1' },
+      env: { ...environment, GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '' },
     }).status === 0;
     assert.equal(hasBaseTree(), false, `${lane} needs a promised base tree`);
     const packDir = join(clone, '.git', 'objects', 'pack');
     const packsBefore = readdirSync(packDir).sort();
     const trace = join(dir, `${lane}.trace`);
-    const env = { ...environment, GIT_TRACE_PACKET: trace };
-    if (noLazyFetch !== undefined) env.GIT_NO_LAZY_FETCH = noLazyFetch;
+    const env = { ...environment, GIT_TRACE_PACKET: trace, ...gitEnvironment };
     const plan = JSON.parse(execFileSync(process.execPath,
       [cli, '--json', '--root', clone, '--config', config, ...flags], { env, encoding: 'utf8' }));
     assert.equal(hasBaseTree(), selected, lane);
