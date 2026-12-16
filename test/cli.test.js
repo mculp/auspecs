@@ -373,6 +373,81 @@ test('CI proves both cumulative scopes and keeps the genuine second-push selecti
   assertCIFallback(repo.json('--config', 'auspex.json', '--base', first, '--at', head), 'scope-audit-drift');
 });
 
+for (const storage of ['loose', 'packed']) {
+  test(`CI preserves scoped selection in a local clone with shared ${storage} objects`, (t) => {
+    const repo = scopedCIFixture(t);
+    const first = repo.advance('lib.js', 'export const x = 2;');
+    const before = runNodeTests(repo.root);
+    assert.equal(before.status, 0, before.stdout);
+    assert.match(before.stdout, /^# pass 4$/m);
+    assert.match(before.stdout, /^# skipped 0$/m);
+    const head = repo.advance('beta.js', 'export const beta = 2;');
+    const ordinary = repo.plan(first);
+    assert.equal(ordinary.mode, 'selected');
+    assert.deepEqual(ordinary.selectedChecks.map(({ id }) => id), ['other', 'smoke']);
+    if (storage === 'packed') repo.git('gc', '--quiet');
+
+    const directory = dirname(repo.root);
+    const shared = join(directory, 'shared');
+    const copied = join(directory, 'copied');
+    repo.git('clone', '--quiet', '--local', repo.root, shared);
+    repo.git('clone', '--quiet', '--local', '--no-hardlinks', repo.root, copied);
+    const objectDir = '.git/objects';
+    const object = storage === 'packed'
+      ? `pack/${readdirSync(join(shared, objectDir, 'pack')).find((path) => path.endsWith('.pack'))}`
+      : `${head.slice(0, 2)}/${head.slice(2)}`;
+    const sharedObject = join(shared, objectDir, object);
+    const source = statSync(join(repo.root, objectDir, object), { bigint: true });
+    const linked = statSync(sharedObject, { bigint: true });
+    assert.equal(linked.ino, source.ino);
+    assert.ok(linked.nlink > 1n);
+    assert.equal(statSync(join(copied, objectDir, object)).nlink, 1);
+    const args = ['--config', 'auspex.json', '--ci-event', join(directory, 'event.json'),
+      '--ci-context', join(directory, 'context.json')];
+    assert.deepEqual(repo.json('--root', shared, ...args), ordinary);
+    assert.deepEqual(repo.json('--root', copied, ...args), ordinary);
+
+    if (storage === 'loose') {
+      const ignored = 'ignored.txt';
+      linkSync(sharedObject, join(shared, ignored));
+      const aliased = repo.json('--root', shared, ...args);
+      assertCIFallback(aliased, 'scope-hard-link-unverified');
+      assert.deepEqual(aliased.fallback, [{ code: 'scope-hard-link-unverified', path: ignored }]);
+      rmSync(join(shared, ignored));
+
+      const otherPath = `${objectDir}/extra-input`;
+      linkSync(sharedObject, join(shared, otherPath));
+      const extra = repo.json('--root', shared, ...args);
+      assertCIFallback(extra, 'scope-hard-link-unverified');
+      assert.deepEqual(extra.fallback, [{ code: 'scope-hard-link-unverified', path: otherPath }]);
+      rmSync(join(shared, otherPath));
+
+      const lookalike = `${objectDir}/11/${'1'.repeat(38)}`;
+      mkdirSync(dirname(join(shared, lookalike)), { recursive: true });
+      symlinkSync('../../../missing-object', join(shared, lookalike));
+      const symlink = repo.json('--root', shared, ...args);
+      assertCIFallback(symlink, 'scope-link-unverified');
+      assert.deepEqual(symlink.fallback, [{ code: 'scope-link-unverified', path: lookalike }]);
+      rmSync(join(shared, lookalike));
+
+      const redirected = JSON.parse(execFileSync(process.execPath, [cli, '--json', '--root', shared, ...args], {
+        encoding: 'utf8', env: { ...process.env, GIT_OBJECT_DIRECTORY: join(repo.root, objectDir) },
+      }));
+      assertCIFallback(redirected, 'scope-hard-link-unverified');
+      assert.ok(redirected.fallback.some(({ path }) => path === `${objectDir}/${object}`));
+
+      const worktree = join(directory, 'worktree');
+      repo.git('worktree', 'add', '--quiet', '--detach', worktree, head);
+      assert.ok(statSync(join(worktree, '.git')).isFile());
+      assert.deepEqual(repo.json('--root', worktree, ...args), ordinary);
+      linkSync(sharedObject, join(worktree, ignored));
+      const linkedWorktree = repo.json('--root', worktree, ...args);
+      assertCIFallback(linkedWorktree, 'scope-hard-link-unverified');
+      assert.deepEqual(linkedWorktree.fallback, [{ code: 'scope-hard-link-unverified', path: ignored }]);
+    }
+  });
+}
+
 test('CI preserves an unrelated unchanged link to a regular predecessor file', async (t) => {
   const linkPath = 'links/asset-link';
   const linkText = '../assets/blue.json';

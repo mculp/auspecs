@@ -78,6 +78,28 @@ function commitConfigBlob(git, tip, path) {
   return decoder.decode(git(['rev-parse', '--verify', '--end-of-options', `${tip}:${path}`])).trim();
 }
 
+function privateObjectPaths(root, git) {
+  const admin = join(root, '.git');
+  const objects = join(admin, 'objects');
+  try {
+    if (!lstatSync(admin, { throwIfNoEntry: false })?.isDirectory() ||
+        !lstatSync(objects, { throwIfNoEntry: false })?.isDirectory() || realpathSync(objects) !== objects) return;
+    const [dir, common, store, format, ...rest] = decoder.decode(git([
+      'rev-parse', '--path-format=absolute', '--absolute-git-dir', '--git-common-dir',
+      '--git-path', 'objects', '--show-object-format=storage',
+    ])).replace(/\n$/, '').split('\n');
+    if (dir !== admin || common !== admin || store !== objects || rest.length) return;
+    if (format !== 'sha1' && format !== 'sha256') return;
+    const digits = format === 'sha1' ? 40 : 64;
+    // Local clones share object payloads and the indexes made by Git gc.
+    const loose = `[a-f0-9]{2}/[a-f0-9]{${digits - 2}}`;
+    const pack = `pack/pack-[a-f0-9]{${digits}}\\.(?:pack|idx|rev|bitmap|mtimes)`;
+    return new RegExp(`^\\.git/objects/(?:${loose}|${pack}|info/(?:commit-graph|packs))$`);
+  } catch {
+    // Keep inspecting all regular files when Git's storage layout is unclear.
+  }
+}
+
 function uniqueMergeBase(git, base, head) {
   const bases = decoder.decode(git(['merge-base', '--all', base, head])).trim().split('\n');
   if (bases.length !== 1) throw new Error('Ambiguous merge base.');
@@ -397,7 +419,7 @@ export function readChangeSet(root, {
             if (changes.some(({ path, from }) => !historyPaths.has(path) || (from && !historyPaths.has(from)))) {
               throw new Error('Event paths are missing from the scope history.');
             }
-            const linkAudit = scopeLinkAudit(root, tracked);
+            const linkAudit = scopeLinkAudit(root, tracked, privateObjectPaths(root, git));
             result.ciScope = {
               head: headChanges,
               predecessor: cumulativeChanges(git, auditedAt, predecessor,

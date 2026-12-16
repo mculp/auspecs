@@ -53,7 +53,7 @@ function confinedFile(root, directory, request) {
   return null;
 }
 
-export function scopeLinkAudit(root, files) {
+export function scopeLinkAudit(root, files, privateObjects) {
   const links = [];
   const issues = [];
   const directories = [''];
@@ -80,7 +80,9 @@ export function scopeLinkAudit(root, files) {
           // The other inode name may be ignored or outside the checkout.
           const stat = lstatSync(platformPath.join(root, path), { throwIfNoEntry: false });
           if (!stat?.isFile()) issues.push({ code: 'scope-link-unverified', path });
-          else if (stat.nlink !== 1) issues.push({ code: 'scope-hard-link-unverified', path });
+          else if (stat.nlink !== 1 && !privateObjects?.test(path)) {
+            issues.push({ code: 'scope-hard-link-unverified', path });
+          }
         }
       }
     }
