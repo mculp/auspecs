@@ -131,7 +131,9 @@ function verifyAuditConfig(root, { auditedAt, head, configPath, tracked, changes
   issues.push({ code: 'scope-audit-drift', path: configPath, detail: auditedAt });
 }
 
-export function readChangeSet(root, { base = 'origin/main', at, auditedAt, configPath, verifyWorktree = false } = {}) {
+export function readChangeSet(root, {
+  base = 'origin/main', at, auditedAt, configPath, verifyWorktree = false, sameCommitCheckout = false,
+} = {}) {
   const refs = {
     mode: at === undefined ? 'worktree' : 'commit',
     baseRef: base,
@@ -152,7 +154,8 @@ export function readChangeSet(root, { base = 'origin/main', at, auditedAt, confi
     const checkedOut = commit(root, 'HEAD');
     refs.head = at === undefined ? checkedOut : commit(root, at);
     refs.base = commit(root, base);
-    if (decoder.decode(git(root, 'rev-parse', '--is-shallow-repository')).trim() === 'true') {
+    if (!(sameCommitCheckout && refs.base === refs.head) &&
+        decoder.decode(git(root, 'rev-parse', '--is-shallow-repository')).trim() === 'true') {
       issues.push({ code: 'shallow-history' });
     }
     const bases = decoder.decode(git(root, 'merge-base', '--all', refs.base, refs.head)).trim().split('\n');

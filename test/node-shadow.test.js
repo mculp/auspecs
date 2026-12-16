@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, posix, win32 } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { snapshot } from '../scripts/node-shadow-inputs.mjs';
 import { compareRuns, readResults } from '../scripts/node-shadow-results.mjs';
 
 const cli = fileURLToPath(new URL('../scripts/node-shadow.mjs', import.meta.url));
@@ -21,7 +22,10 @@ function fixture(t, { scoped = false, extra = {} } = {}) {
   mkdirSync(root);
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
-  const write = (file, contents) => writeFileSync(join(root, file), contents);
+  const write = (file, contents) => {
+    mkdirSync(join(root, posix.dirname(file)), { recursive: true });
+    writeFileSync(join(root, file), contents);
+  };
   git('init', '-q');
   git('config', 'user.name', 'Auspex Tests');
   git('config', 'user.email', 'auspex@example.invalid');
@@ -375,4 +379,145 @@ test('observed Windows boundaries use Git paths and POSIX keeps literal backslas
     assert.deepEqual(result.files, [expected]);
     assert.equal(result.fileResults[0].file, expected);
   }
+});
+
+for (const ignored of [false, true]) {
+  test(`shadow invalidates metadata-only changes to ${ignored ? 'ignored' : 'pinned tracked'} inputs`, { skip: !node22 }, (t) => {
+    const { root, git, write, run } = fixture(t);
+    if (ignored) write('.gitignore', '/asset.txt\n');
+    write('asset.txt', 'same bytes');
+    write('always.test.js', `import test from 'node:test';
+import assert from 'node:assert/strict';
+import { statSync, utimesSync } from 'node:fs';
+test('fixture cache is fresh', () => {
+  assert.equal(statSync('asset.txt').mtimeMs, 1700000000000);
+  utimesSync('asset.txt', 1700000001, 1700000001);
+});`);
+    git('add', '.');
+    git('commit', '-qm', 'metadata fixture');
+    utimesSync(join(root, 'asset.txt'), 1700000000, 1700000000);
+    const target = git('rev-parse', 'HEAD');
+    const { exit, result } = run('--at', target, '--retries', '0');
+    assert.equal(exit, 2);
+    assert.deepEqual(result.authority, { exit: 0, verified: false });
+    assert.equal(result.comparison.comparable, false);
+    assert.equal(result.inputIssues[0].observed.digest, result.checkout.digest);
+    assert.notEqual(result.inputIssues[0].observed.metadataDigest, result.checkout.metadataDigest);
+    assert.deepEqual(result.inputIssues[0].issues, [{ code: 'checkout-input-metadata-changed' }]);
+    assert.deepEqual(result.shadow, []);
+    assert.equal(git('status', '--porcelain'), '');
+  });
+}
+
+test('fresh clone hooks have identical IDs and retain user test names', { skip: !node22 }, (t) => {
+  const { dir, root, git, write, run } = fixture(t);
+  write('always.test.js', `import { test, after } from 'node:test';
+test(import.meta.filename, () => {});
+after(() => { throw new Error('ordinary cleanup failure'); });
+`);
+  git('commit', '-qam', 'cleanup fixture');
+  const other = join(dir, 'fresh');
+  git('clone', '-q', '--local', root, other);
+  const config = join(dir, 'config.json');
+  utimesSync(join(other, 'always.test.js'), 1700000000, 1700000000);
+  const before = snapshot(root, config);
+  const fresh = snapshot(realpathSync(other), config);
+  assert.equal(before.digest, fresh.digest);
+  assert.notEqual(before.metadataDigest, fresh.metadataDigest);
+  const first = run('--retries', '0');
+  const otherRun = spawnSync(process.execPath, [cli, '--root', other, '--config', config,
+    '--base', 'HEAD', '--retries', '0'], { cwd: other, encoding: 'utf8', env: cleanEnv });
+  assert.equal(otherRun.status, 1, otherRun.stderr);
+  const second = JSON.parse(otherRun.stdout);
+  const hookId = ({ full }) => full[0].tests.find(({ kind }) => kind === 'hook').id;
+  assert.equal(first.exit, 1);
+  assert.equal(first.result.comparison.comparable, true);
+  assert.equal(second.comparison.comparable, true);
+  assert.equal(hookId(first.result), hookId(second));
+  for (const [result, cwd] of [[first.result, root], [second, realpathSync(other)]]) {
+    assert.deepEqual(result.comparison.matchedFailures, [hookId(result)]);
+    assert.equal(result.full[0].tests.find(({ file, kind }) => file === 'always.test.js' && kind === 'test').names[0],
+      join(cwd, 'always.test.js'));
+  }
+});
+
+function linkDirectory(target, destination) {
+  symlinkSync(target, destination, process.platform === 'win32' ? 'junction' : 'dir');
+}
+
+test('ignored local workspace links are verified with complete tracked and ignored descendants', { skip: !node22 }, (t) => {
+  const { root, git, write, run } = fixture(t);
+  write('.gitignore', '/node_modules/\n/packages/shared/generated.txt\n');
+  write('packages/shared/package.json', '{"name":"shared","type":"module","exports":"./entry.js"}');
+  write('packages/shared/entry.js', 'export const value = 2;');
+  write('packages/shared/generated.txt', 'ready');
+  write('always.test.js', `import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { value } from 'shared';
+test('linked workspace', () => {
+  assert.equal(value, 2);
+  assert.equal(readFileSync('node_modules/shared/generated.txt', 'utf8'), 'ready');
+});`);
+  git('add', '.');
+  git('commit', '-qm', 'workspace fixture');
+  mkdirSync(join(root, 'node_modules'));
+  linkDirectory(join(root, 'packages/shared'), join(root, 'node_modules/shared'));
+  const { exit, result } = run();
+  assert.equal(exit, 0);
+  assert.equal(result.authority.verified, true);
+  assert.equal(result.mode, 'full-fallback');
+  assert.equal(result.shadow[0].verified, true);
+  assert.equal(result.full[0].tests.find(({ file }) => file === 'always.test.js').status, 'pass');
+});
+
+test('ignored directory links reject external targets, cycles and uncovered descendants', { skip: !node22 }, (t) => {
+  const { dir, root, git, write, run } = fixture(t);
+  write('.gitignore', '/node_modules/\n');
+  write('packages/shared/index.js', 'export {};');
+  git('add', '.');
+  git('commit', '-qm', 'workspace inventory fixture');
+  mkdirSync(join(root, 'node_modules'));
+  mkdirSync(join(dir, 'external'));
+  const link = join(root, 'node_modules/shared');
+  linkDirectory(join(dir, 'external'), link);
+  let observed = run();
+  assert.equal(observed.exit, 2);
+  assert.deepEqual(observed.result.checkout.issues, [{ code: 'unverified-input-link', path: 'node_modules/shared' }]);
+  rmSync(link);
+
+  linkDirectory(join(root, 'packages/shared'), link);
+  const cycle = join(root, 'packages/shared/cycle');
+  linkDirectory(join(root, 'packages/shared'), cycle);
+  observed = run();
+  assert.equal(observed.exit, 2);
+  assert.ok(observed.result.checkout.issues.some(({ code, path }) =>
+    code === 'unverified-input-link' && path === 'node_modules/shared'));
+  rmSync(cycle);
+
+  write('packages/shared/.git', 'outside the supported descendant inventory');
+  observed = run();
+  assert.equal(observed.exit, 2);
+  assert.ok(observed.result.checkout.issues.some(({ code, path }) =>
+    code === 'unverified-input-link' && path === 'node_modules/shared'));
+});
+
+test('verified shallow checkout uses stock when history prevents selection', { skip: !node22 }, (t) => {
+  const { root, dir, git, write } = fixture(t);
+  git('commit', '--allow-empty', '-qm', 'intermediate fixture revision');
+  write('value.js', 'export const value = 2;\n');
+  git('commit', '-qam', 'second fixture revision');
+  const shallow = join(dir, 'shallow');
+  git('clone', '-q', '--depth=2', pathToFileURL(root).href, shallow);
+  assert.equal(git('-C', shallow, 'rev-parse', '--is-shallow-repository'), 'true');
+  const at = git('rev-parse', 'HEAD');
+  const execution = spawnSync(process.execPath, [cli, '--root', shallow, '--config', join(dir, 'config.json'),
+    '--base', 'HEAD^', '--at', at, '--retries', '0'], { cwd: shallow, encoding: 'utf8', env: cleanEnv });
+  assert.equal(execution.status, 1, execution.stderr);
+  const result = JSON.parse(execution.stdout);
+  assert.deepEqual(result.authority, { exit: 1, verified: true });
+  assert.deepEqual(result.checkout.issues, []);
+  assert.equal(result.mode, 'full-fallback');
+  assert.ok(result.planning.plan.fallback.some(({ code }) => code === 'shallow-history'));
+  assert.deepEqual(result.full[0].files, result.shadow[0].files);
 });

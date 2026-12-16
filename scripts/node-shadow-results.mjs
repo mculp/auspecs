@@ -98,7 +98,9 @@ export function readResults(root, output, pathApi = platformPath) {
       }
 
       const hook = type === 'test:fail' && error?.type === 'hookFailed' && nesting === 0 && !parents.length;
-      const leaf = hook ? { ...frame(event, siblings), seen: siblings } : parents.pop();
+      // Node names the standalone root after() event with its absolute source file.
+      const hookEvent = hook && normalize(name) === file ? { ...event, name: 'after hook' } : event;
+      const leaf = hook ? { ...frame(hookEvent, siblings), seen: siblings } : parents.pop();
       if (!leaf || (!hook && (parents.length !== nesting || leaf.key !== JSON.stringify(definition(event))))) {
         issues.add('invalid-test-end');
         continue;

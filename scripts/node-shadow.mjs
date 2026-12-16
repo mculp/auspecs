@@ -126,7 +126,7 @@ async function main() {
   const nodeArgs = ['--test', '--test-reporter', reporter];
   const stock = stockSettings(root, env, process.execArgv);
   const result = {
-    version: 2, collector: 'node-shadow-v2', root, checkout: null, base: null,
+    version: 3, collector: 'node-shadow-v3', root, checkout: null, base: null,
     requestedBase: values.base, at: values.at ?? null, node: process.version,
     stock: { ...stock, argv: [process.execPath, ...nodeArgs] }, cpuCount: availableParallelism(),
     timeoutMs: timeout, retries, planning: null, inventory: null, inputIssues: [],
@@ -163,6 +163,7 @@ async function main() {
     const observed = snapshot(root, configPath, values.at);
     const issues = observed.issues.slice();
     if (observed.digest !== before.digest) issues.push({ code: 'checkout-inputs-changed' });
+    if (observed.metadataDigest !== before.metadataDigest) issues.push({ code: 'checkout-input-metadata-changed' });
     if (issues.length) result.inputIssues.push({ stage, issues, observed });
     return issues.length === 0;
   }

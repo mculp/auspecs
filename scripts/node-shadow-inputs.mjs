@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { ignoredPaths, readChangeSet } from '../src/git.js';
 import { relativeGitPath } from '../src/repo-path.js';
@@ -32,37 +32,96 @@ export function stockSettings(root, env, execArgv) {
 }
 
 export function snapshot(root, configPath, at) {
-  const changeSet = readChangeSet(root, { base: at ?? 'HEAD', at, verifyWorktree: true });
+  const changeSet = readChangeSet(root, { base: at ?? 'HEAD', at, verifyWorktree: true, sameCommitCheckout: true });
   const issues = [...changeSet.issues];
   const hash = createHash('sha256');
+  const metadata = createHash('sha256');
   hash.update(JSON.stringify([changeSet.refs.head, changeSet.digest]));
+  const stats = new Map();
+  const directories = new Map();
+  const recordMetadata = (path, stat) => {
+    metadata.update(JSON.stringify([path, [stat.dev, stat.ino, stat.mode, stat.size,
+      stat.mtimeNs, stat.ctimeNs, stat.birthtimeNs].map(String)]));
+  };
+  function observedStat(path) {
+    if (!stats.has(path)) {
+      const stat = lstatSync(resolve(root, path), { bigint: true, throwIfNoEntry: false });
+      stats.set(path, stat);
+      if (stat) recordMetadata(path, stat);
+      else metadata.update(JSON.stringify([path, null]));
+    }
+    return stats.get(path);
+  }
   let ignored = [];
   try {
-    const configLink = lstatSync(configPath, { throwIfNoEntry: false });
+    const configLink = lstatSync(configPath, { bigint: true, throwIfNoEntry: false });
     if (configLink?.isSymbolicLink()) hash.update(readlinkSync(configPath));
-    if (configLink) hash.update(readFileSync(configPath));
+    if (configLink) {
+      hash.update(readFileSync(configPath));
+      recordMetadata('config', configLink);
+      if (configLink.isSymbolicLink()) recordMetadata('config-target', statSync(configPath, { bigint: true }));
+    }
 
-    ignored = ignoredPaths(root).sort();
+    ignored = ignoredPaths(root);
     const known = new Set([...changeSet.files, ...ignored]);
-    for (const path of ignored) {
+    const active = new Set();
+    const linkedDirectories = new Map();
+
+    function verifyLink(path) {
+      let target;
+      try { target = relativeGitPath(root, realpathSync(resolve(root, path))); }
+      catch { return false; }
+      if (!target) return false;
+      const stat = observedStat(target);
+      if (stat?.isFile()) return known.has(target);
+      return stat?.isDirectory() && verifyDirectory(target);
+    }
+
+    function verifyDirectory(path) {
+      if (active.has(path)) return false;
+      if (linkedDirectories.has(path)) return linkedDirectories.get(path);
+      active.add(path);
+      const names = readdirSync(resolve(root, path)).sort();
+      directories.set(path, [String(observedStat(path).mode), names]);
+      const covered = names.every((name) => {
+        const child = `${path}/${name}`;
+        if (!relativeGitPath(root, resolve(root, child))) return false;
+        const stat = observedStat(child);
+        if (stat?.isDirectory()) return verifyDirectory(child);
+        return known.has(child) && (stat?.isFile() || (stat?.isSymbolicLink() && verifyLink(child)));
+      });
+      active.delete(path);
+      linkedDirectories.set(path, covered);
+      return covered;
+    }
+
+    for (const path of [...known].sort()) {
+      const stat = observedStat(path);
+      if (!stat?.isSymbolicLink()) continue;
+      if (!verifyLink(path)) issues.push({ code: 'unverified-input-link', path });
+    }
+    for (const path of ignored.sort()) {
       const file = resolve(root, path);
-      const stat = lstatSync(file);
-      hash.update(JSON.stringify([path, stat.mode, stat.size]));
+      const stat = observedStat(path);
+      if (!stat) {
+        issues.push({ code: 'unverified-ignored-file', path });
+        continue;
+      }
+      hash.update(JSON.stringify([path, String(stat.mode), String(stat.size)]));
       if (stat.isSymbolicLink()) {
-        const target = realpathSync(file);
         hash.update(readlinkSync(file));
-        // A linked directory or unknown target can expose bytes outside this inventory.
-        if (!known.has(relativeGitPath(root, target)) || !lstatSync(target).isFile()) {
-          issues.push({ code: 'unverified-ignored-link', path });
-        }
       } else if (stat.isFile()) {
         hash.update(readFileSync(file));
       } else {
         issues.push({ code: 'unverified-ignored-file', path });
       }
     }
+    hash.update(JSON.stringify([...directories.entries()].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)));
   } catch (error) {
     issues.push({ code: 'unverified-inputs', detail: error.code ?? 'input-snapshot-error' });
   }
-  return { head: changeSet.refs.head, digest: hash.digest('hex'), ignoredCount: ignored.length, issues };
+  return {
+    head: changeSet.refs.head, digest: hash.digest('hex'), metadataDigest: metadata.digest('hex'),
+    ignoredCount: ignored.length, issues,
+  };
 }
