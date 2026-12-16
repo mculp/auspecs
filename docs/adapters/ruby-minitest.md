@@ -7,7 +7,7 @@ suite execution to the caller.
 ## Plan a candidate
 
 The fixture uses Node 22.22.3 and Ruby 3.4.13. Use Ruby 3.4 or later, a Node
-version supported by Auspex, and the locked Auspex dependencies. Keep the
+version supported by Auspecs, and the locked Auspecs dependencies. Keep the
 target checkout free of ignored files and keep the audit file outside it.
 
 ~~~sh

@@ -10,8 +10,8 @@ import { createPlan } from '../src/planner.js';
 import { relativeGitPath } from '../src/repo-path.js';
 import { ciScopedImportGraph, readScope, scopedImportGraph } from '../src/scope.js';
 
-const usage = 'Usage: auspex [--dry | --json] [--root DIR] [--config FILE] ' +
-  '[--base REF] [--at REF]\n       or: auspex [--dry | --json] [--root DIR] [--config FILE] ' +
+const usage = 'Usage: auspecs [--dry | --json] [--root DIR] [--config FILE] ' +
+  '[--base REF] [--at REF]\n       or: auspecs [--dry | --json] [--root DIR] [--config FILE] ' +
   '--ci-event EVENT.json --ci-context CONTEXT.json';
 const implementation = [
   import.meta.url,
@@ -154,6 +154,6 @@ async function main() {
 try {
   await main();
 } catch (error) {
-  console.error(`auspex: ${error.message}`);
+  console.error(`auspecs: ${error.message}`);
   process.exitCode = 1;
 }

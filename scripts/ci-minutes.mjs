@@ -42,6 +42,6 @@ try {
     netSavedMinutes: stock.minutes - candidate.minutes,
   }, null, 2));
 } catch (error) {
-  console.error(`auspex ci-minutes: ${error.message}`);
+  console.error(`auspecs ci-minutes: ${error.message}`);
   process.exitCode = 1;
 }

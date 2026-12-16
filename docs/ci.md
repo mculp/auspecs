@@ -2,7 +2,7 @@
 
 ## Plan an event
 
-Run the pinned Auspex CLI from a trusted checkout. Point it at the exact clean worktree that CI will test.
+Run the pinned Auspecs CLI from a trusted checkout. Point it at the exact clean worktree that CI will test.
 
 ```sh
 node bin/auspex.js --json --root DIR --config FILE \
@@ -17,7 +17,7 @@ Use full lowercase commit IDs in the normalized event JSON.
 
 The calling CI code must verify event provenance and the source repository and ref before writing the event file. Supply a protected context file outside the tested checkout. It contains `eventSha256` and `configSha256` over the exact file bytes, the current `policy` digest, and `predecessor` with `sha`, `policy`, `conclusion`, and `approved`. All digests are lowercase SHA-256. Define the policy digest from the pinned planner, inventory and rules, runner settings, and required check policy. Keep it stable while those inputs are unchanged.
 
-Look up the authoritative predecessor for push `before` or the PR merge base. Set `approved: true` only if a trusted source shows the exact commit ran every required prerequisite and finished successfully under the same policy in the approved workflow context. Use the authoritative attempt and treat unknown, skipped, failed or cancelled checks as ineligible. The context records this verification. Protect it from changes by tested code. Auspex verifies file digests, ancestry, and the predecessor's SHA, approval, conclusion and policy. The selector makes no network queries for proofs.
+Look up the authoritative predecessor for push `before` or the PR merge base. Set `approved: true` only if a trusted source shows the exact commit ran every required prerequisite and finished successfully under the same policy in the approved workflow context. Use the authoritative attempt and treat unknown, skipped, failed or cancelled checks as ineligible. The context records this verification. Protect it from changes by tested code. Auspecs verifies file digests, ancestry, and the predecessor's SHA, approval, conclusion and policy. The selector makes no network queries for proofs.
 
 CI scope planning verifies the audit through both the exact predecessor and the tested head. It checks committed path history, including changes later reverted, and rechecks declared impacts against each tree. Use an audited config tracked in both trees. When both proofs hold, selection uses the genuine event range plus the always-run checks. A selective run alone cannot approve the next predecessor.
 

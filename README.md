@@ -1,14 +1,26 @@
-# Auspex
+# Auspecs
 
-Auspex is one planner that picks the tests a change can affect for local runs and CI. When it is unsure, it runs everything.
+Auspecs is one planner that picks the tests a change can affect for local runs and CI. When it is unsure, it runs everything.
 
-Local runs and CI both pay for tests a change cannot affect. Auspex aims to reduce that cost with deterministic plans, a reason for every selection, full-suite fallback on uncertainty, shadow mode before trust, and runner-agnostic adapters.
+Local runs and CI both pay for tests a change cannot affect. Auspecs aims to reduce that cost with deterministic plans, a reason for every selection, full-suite fallback on uncertainty, shadow mode before trust, and runner-agnostic adapters.
 
 The planner core and Node import provider are available for local plans. The [Chunky adapter contract](docs/adapters/chunky.md) supports audited local scopes.
 
+## Name and compatibility
+
+Auspecs was called Auspex before. The command is now `auspecs`. These keep the old name so existing callers work:
+
+- the `auspex` command and the `bin/auspex.js` file, which both commands run
+- the private npm package name `auspex` and its imports: `auspex`, `auspex/git`, and `auspex/node`
+- the default `auspex.json` config file
+- the Ruby adapter command path, Plan and receipt fields, and fallback behavior
+- the GitHub repository URL
+
+Commits from before the rename have no `auspecs` command. A caller pinned to one keeps using `auspex` or `bin/auspex.js`.
+
 ## Plan Node checks
 
-Use Node.js 22.20+ on the Node 22 line, Node 24, or Node 26 and later. Run `npm ci` in Auspex, then give the CLI a complete inventory for the target repository. For example, an `auspex.json` in that repository could contain
+Use Node.js 22.20+ on the Node 22 line, Node 24, or Node 26 and later. Run `npm ci` in the Auspecs checkout, then give the CLI a complete inventory for the target repository. For example, an `auspex.json` in that repository could contain
 
 ```json
 {
@@ -27,6 +39,8 @@ Use Node.js 22.20+ on the Node 22 line, Node 24, or Node 26 and later. Run `npm 
 node bin/auspex.js --root /path/to/repo --dry
 node bin/auspex.js --root /path/to/repo --json
 ```
+
+Where the package is installed, run `auspecs --root /path/to/repo --dry`.
 
 By default the CLI uses the merge base with `origin/main` and includes committed, staged, unstaged, and non-ignored untracked changes. Use `--base REF` to pick another base, `--config FILE` to pick another inventory and policy file, or `--at REF` to plan for the matching clean checkout. Pinned mode falls back when a Git conversion leaves raw checkout bytes different from the indexed blob. Both output modes report selections and fallback reasons. A successful command means it produced a plan.
 
