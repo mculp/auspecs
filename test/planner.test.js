@@ -68,6 +68,25 @@ test('requires a dependency provider before pruning', () => {
   assert.equal(result.selectedChecks.length, checks.length);
 });
 
+test('uses the full inventory when a provider result is malformed', () => {
+  const valid = { version: 'fixture', edges, issues: [] };
+  for (const invalid of [
+    { ...valid, version: '' },
+    { ...valid, edges: [['app.test.js', '../outside.js']] },
+    { ...valid, issues: undefined },
+    { ...valid, issues: [{}] },
+  ]) {
+    const result = createPlan({
+      changeSet: { changes: [change('src/lib.js')], refs, issues: [], digest: 'diff' },
+      checks,
+      providers: [valid, invalid],
+    });
+    assert.equal(result.mode, 'full');
+    assert.deepEqual(result.fallback, [{ code: 'invalid-provider' }]);
+    assert.equal(result.selectedChecks.length, checks.length);
+  }
+});
+
 for (const [label, path, expected, options = {}, status, from] of [
   ['unmapped path', 'unknown.data', 'unmapped-change'],
   ['unmapped read', 'asset.svg', 'unmapped-read', {
