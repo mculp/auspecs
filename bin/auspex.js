@@ -96,7 +96,7 @@ async function main() {
     throw new Error('CI event planning supplies the base and tested commit.');
   }
 
-  const root = repositoryRoot(values.root ?? process.cwd());
+  const root = repositoryRoot(values.root ?? process.cwd(), { offline: ciMode });
   const configPath = resolve(root, values.config ?? 'auspex.json');
   const configTarget = realpathSync(configPath);
   const configBytes = readFileSync(configPath);

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -202,6 +202,47 @@ test('CI falls back for shallow history even when both endpoints are available',
   repo.git('clone', '--quiet', '--depth=3', pathToFileURL(repo.root).href, shallow);
   const plan = repo.plan('--root', shallow);
   assertCIFallback(plan, 'shallow-history');
+});
+
+test('CI keeps promisor objects offline while local and pinned plans honor Git settings', (t) => {
+  const { root, config, git, before, head, eventPath, contextPath, save } = ciFixture(t);
+  git('config', 'uploadpack.allowFilter', 'true');
+  git('config', 'uploadpack.allowAnySHA1InWant', 'true');
+  save();
+  const environment = { ...process.env, GIT_ALLOW_PROTOCOL: 'file' };
+  delete environment.GIT_NO_LAZY_FETCH;
+  const dir = dirname(config);
+  for (const [lane, flags, noLazyFetch, selected] of [
+    ['worktree', ['--base', before], undefined, true],
+    ['pinned', ['--base', before, '--at', head], undefined, true],
+    ['caller-offline', ['--base', before, '--at', head], '1', false],
+    ['ci', ['--ci-event', eventPath, '--ci-context', contextPath], '0', false],
+  ]) {
+    const clone = join(dir, lane);
+    execFileSync('git', ['clone', '--quiet', '--no-checkout', '--filter=tree:0', pathToFileURL(root).href, clone],
+      { env: environment });
+    execFileSync('git', ['-C', clone, 'checkout', '--quiet', '--detach', head], { env: environment });
+    const hasBaseTree = () => spawnSync('git', ['-C', clone, 'cat-file', '-e', `${before}^{tree}`], {
+      env: { ...environment, GIT_NO_LAZY_FETCH: '1' },
+    }).status === 0;
+    assert.equal(hasBaseTree(), false, `${lane} needs a promised base tree`);
+    const packDir = join(clone, '.git', 'objects', 'pack');
+    const packsBefore = readdirSync(packDir).sort();
+    const trace = join(dir, `${lane}.trace`);
+    const env = { ...environment, GIT_TRACE_PACKET: trace };
+    if (noLazyFetch !== undefined) env.GIT_NO_LAZY_FETCH = noLazyFetch;
+    const plan = JSON.parse(execFileSync(process.execPath,
+      [cli, '--json', '--root', clone, '--config', config, ...flags], { env, encoding: 'utf8' }));
+    assert.equal(hasBaseTree(), selected, lane);
+    if (selected) {
+      assert.equal(plan.mode, 'selected', JSON.stringify(plan.fallback));
+      assert.deepEqual(plan.selectedChecks.map(({ id }) => id), ['app', 'smoke']);
+    } else {
+      assertCIFallback(plan, 'incomplete-diff');
+      assert.deepEqual(readdirSync(packDir).sort(), packsBefore, lane);
+      assert.equal(statSync(trace, { throwIfNoEntry: false })?.size ?? 0, 0, lane);
+    }
+  }
 });
 
 function scopedFixture(t) {

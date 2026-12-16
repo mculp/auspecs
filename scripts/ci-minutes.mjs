@@ -40,7 +40,6 @@ try {
   const candidate = tally(ledger.candidate, knownJobs);
   console.log(JSON.stringify({ baseline, stock, candidate,
     netSavedMinutes: stock.minutes - candidate.minutes,
-    savedAgainstBaselineMinutes: baseline.minutes - candidate.minutes,
   }, null, 2));
 } catch (error) {
   console.error(`auspex ci-minutes: ${error.message}`);

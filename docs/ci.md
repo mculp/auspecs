@@ -13,7 +13,7 @@ Use full lowercase commit IDs in the normalized event JSON.
 
 - Push uses `{"name":"push","before":"…","head":"…","forced":false,"created":false}`. The planner verifies that `before` is an ancestor and diffs `before..head`.
 - Pull request uses `{"name":"pull_request","base":"…","head":"…","forced":false}`. `base` is the event's target tip and `head` is the tested SHA. The planner diffs from their unique merge base. Set `forced: false` only when the caller can verify the PR update was nonforced.
-- Manual dispatch always uses the stock suite. A forced update, new branch, missing or shallow history, or ambiguous range also uses stock.
+- Manual dispatch always uses the stock suite. A forced update, new branch, missing or shallow history, or ambiguous range also uses stock. CI planning uses locally available Git objects.
 
 The calling CI code must verify event provenance and the source repository and ref before writing the event file. Supply a protected context file outside the tested checkout. It contains `eventSha256` and `configSha256` over the exact file bytes, the current `policy` digest, and `predecessor` with `sha`, `policy`, `conclusion`, and `approved`. All digests are lowercase SHA-256. Define the policy digest from the pinned planner, inventory and rules, runner settings, and required check policy. Keep it stable while those inputs are unchanged.
 
@@ -30,7 +30,7 @@ node scripts/ci-minutes.mjs LEDGER.json
 
 The ledger has `stock` and `candidate` arrays of `{ "id": "repo/run/attempt/job", "kind": "suite", "seconds": 120.01 }` records. Use actual execution IDs for measured jobs and unique synthetic IDs for counterfactual jobs. Record each job's complete runner elapsed seconds, including setup through teardown, with no queue time. Include failed and cancelled jobs that used a runner. Mark separate planner, retry, audit and other jobs as `planner`, `retry`, `audit` and `other`. For work inside a job, include its time in that job's elapsed duration once. Duplicate identical records count once per ledger, while conflicting records fail the replay. A shared physical job may appear in both scenarios and contributes once to each.
 
-The report rounds every job up separately, then reports summed minutes, counts by kind and stock minus candidate minutes. The 137-job, 723-minute historical Linux week is a reference. Use the difference against it only for a comparable full week. Reconcile replay inputs with final job attempts and billing records before reporting measured GitHub usage. Compare a counterfactual to stock over the same workloads and label it as a projection.
+The report rounds every job up separately, then reports summed minutes, counts by kind and `netSavedMinutes` from the supplied stock and candidate ledgers. The 137-job, 723-minute historical Linux week is reference metadata. To evaluate a comparable measured week, reconcile all stock job attempts with billing records and supply those jobs as `stock`. Use a candidate ledger for the same week's workloads, runner class, and check requirements. For the historical week, use its individual job records if available and verify that they total 137 jobs and 723 minutes. Label savings from estimated candidate durations as a projection.
 
 ## Seven-day CI shadow
 
