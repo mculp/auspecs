@@ -445,6 +445,45 @@ for (const [label, alias, request, later, code, namespace] of [
 
 const betaAssertion = "assert.match(readFileSync(path, 'utf8'), /beta = 1;/);\n";
 const esmAssert = "import assert from 'node:assert/strict';\n";
+
+for (const [label, later] of [['first push', false], ['later push', true]]) {
+  test(`CI includes a failing reader of an ignored hard link on the ${label}`, (t) => {
+    const reader = 'linked-reader.test.js';
+    const alias = 'ignored.txt';
+    const repo = scopedCIFixture(t, ({ root, write, config }) => {
+      linkSync(join(root, 'beta.js'), join(root, alias));
+      write(reader, esmAssert + "import { readFileSync } from 'node:fs';\n" +
+        "const input = './ignored.txt';\nconst path = new URL(input, import.meta.url);\n" + betaAssertion);
+      const inventory = JSON.parse(readFileSync(config, 'utf8'));
+      inventory.checks.push({ id: 'linked-reader', path: reader });
+      writeFileSync(config, JSON.stringify(inventory));
+    });
+    assert.equal(repo.git('check-ignore', alias), alias);
+    assert.equal(repo.git('ls-tree', 'HEAD', '--', alias), '');
+    const plan = assertSeededLinkedFailure(repo, reader, 'scope-hard-link-unverified', later);
+    const aliasFile = join(repo.root, alias);
+    assert.equal(statSync(aliasFile).ino, statSync(join(repo.root, 'beta.js')).ino);
+    assert.equal(statSync(aliasFile).nlink, 2);
+    assert.deepEqual(plan.fallback, [
+      { code: 'scope-hard-link-unverified', path: 'beta.js' },
+      { code: 'scope-hard-link-unverified', path: alias },
+    ]);
+
+    // The same plan may prune when the ignored input has separate storage.
+    rmSync(aliasFile);
+    repo.write(alias, 'export const beta = 1;\n');
+    assert.equal(statSync(aliasFile).nlink, 1);
+    assert.equal(repo.git('status', '--porcelain'), '');
+    const stock = runNodeTests(repo.root);
+    assert.equal(stock.status, 0, stock.stdout);
+    assert.match(stock.stdout, /^# pass 5$/m);
+    assert.match(stock.stdout, /^# skipped 0$/m);
+    const separate = repo.plan(plan.refs.mergeBase);
+    assert.equal(separate.mode, 'selected', JSON.stringify(separate.fallback));
+    assert.deepEqual(separate.selectedChecks.map(({ id }) => id), ['other', 'smoke']);
+  });
+}
+
 for (const [label, alias, ignored, commonJS, later, code, source, target = 'beta.js'] of [
   ['encoded static import', 'asset link.js', false, false, true, 'resolution-failure',
     "import { beta } from './asset%20link.js';\nassert.equal(beta, 1);\n"],

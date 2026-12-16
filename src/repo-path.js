@@ -76,6 +76,11 @@ export function scopeLinkAudit(root, files) {
           const target = Buffer.from(request).equals(bytes) ? confinedFile(root, parent, request) : null;
           links.push({ path, request, target });
           if (!files.has(target)) issues.push({ code: 'scope-link-unverified', path, detail: target ?? undefined });
+        } else if (entry.isFile()) {
+          // The other inode name may be ignored or outside the checkout.
+          const stat = lstatSync(platformPath.join(root, path), { throwIfNoEntry: false });
+          if (!stat?.isFile()) issues.push({ code: 'scope-link-unverified', path });
+          else if (stat.nlink !== 1) issues.push({ code: 'scope-hard-link-unverified', path });
         }
       }
     }
