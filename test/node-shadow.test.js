@@ -492,14 +492,14 @@ test('ignored directory links reject external targets, cycles and uncovered desc
   observed = run();
   assert.equal(observed.exit, 2);
   assert.ok(observed.result.checkout.issues.some(({ code, path }) =>
-    code === 'unverified-input-link' && path === 'node_modules/shared'));
+    code === 'unverified-input-link' && path === 'packages/shared/cycle'));
   rmSync(cycle);
 
   write('packages/shared/.git', 'outside the supported descendant inventory');
   observed = run();
   assert.equal(observed.exit, 2);
   assert.ok(observed.result.checkout.issues.some(({ code, path }) =>
-    code === 'unverified-input-link' && path === 'node_modules/shared'));
+    code === 'unverified-input-path' && path === 'packages/shared/.git'));
 });
 
 test('verified shallow checkout uses stock when history prevents selection', { skip: !node22 }, (t) => {
@@ -521,3 +521,74 @@ test('verified shallow checkout uses stock when history prevents selection', { s
   assert.ok(result.planning.plan.fallback.some(({ code }) => code === 'shallow-history'));
   assert.deepEqual(result.full[0].files, result.shadow[0].files);
 });
+
+test('ordinary empty directories are inventoried and creation during stock blocks selection', { skip: !node22 }, (t) => {
+  const { root, git, write, run } = fixture(t);
+  write('fixtures/seed.txt', 'tracked bytes');
+  mkdirSync(join(root, 'fixtures/existing'));
+  write('always.test.js', `import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+test('existing empty fixture directory', () => assert.equal(existsSync('fixtures/existing'), true));`);
+  git('add', '.');
+  git('commit', '-qm', 'stable empty directory fixture');
+  const stable = run();
+  assert.equal(stable.exit, 0);
+  assert.equal(stable.result.comparison.comparable, true);
+
+  write('always.test.js', `import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync } from 'node:fs';
+test('empty incoming directory is absent', () => {
+  assert.equal(existsSync('fixtures/queued'), false);
+  mkdirSync('fixtures/queued');
+});`);
+  git('commit', '-qam', 'create an empty directory during stock');
+  const changed = run('--retries', '0');
+  assert.equal(git('status', '--porcelain'), '');
+  assert.equal(changed.exit, 2);
+  assert.deepEqual(changed.result.authority, { exit: 0, verified: false });
+  assert.deepEqual(changed.result.shadow, []);
+  assert.equal(changed.result.comparison.stableInputs, false);
+  assert.ok(changed.result.inputIssues[0].issues.some(({ code }) => code === 'checkout-inputs-changed'));
+});
+
+for (const directory of [false, true]) {
+  test(`verifies components of ${directory ? 'workspace' : 'file'} links that detour outside`, { skip: !node22 }, (t) => {
+    const { dir, root, git, write, run } = fixture(t);
+    write('.gitignore', '/node_modules/\n/route/\n');
+    write('packages/good/value.txt', 'good');
+    write('packages/bad/value.txt', 'bad');
+    const external = join(dir, 'external');
+    mkdirSync(external);
+    const relay = join(external, 'return');
+    const good = join(root, directory ? 'packages/good' : 'packages/good/value.txt');
+    const bad = join(root, directory ? 'packages/bad' : 'packages/bad/value.txt');
+    symlinkSync(good, relay, directory ? 'dir' : 'file');
+    const target = directory ? 'node_modules/probe/value.txt' : 'node_modules/probe';
+    write('always.test.js', `import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, unlinkSync, symlinkSync } from 'node:fs';
+test('passing input reached through an external relay', () => {
+  assert.equal(readFileSync(${JSON.stringify(target)}, 'utf8'), 'good');
+  unlinkSync(${JSON.stringify(relay)});
+  symlinkSync(${JSON.stringify(bad)}, ${JSON.stringify(relay)}, ${JSON.stringify(directory ? 'dir' : 'file')});
+});`);
+    git('add', '.');
+    git('commit', '-qm', 'external relay fixture');
+    mkdirSync(join(root, 'node_modules'));
+    linkDirectory(external, join(root, 'route'));
+    symlinkSync(join(root, 'route', 'return'), join(root, 'node_modules/probe'), directory ? 'dir' : 'file');
+    if (directory) {
+      linkDirectory(good, join(root, 'node_modules/other-good'));
+      linkDirectory(bad, join(root, 'node_modules/other-bad'));
+    }
+    const { exit, result } = run('--retries', '0');
+    assert.equal(exit, 2);
+    assert.deepEqual(result.authority, { exit: null, verified: false });
+    assert.deepEqual(result.full, []);
+    assert.ok(result.checkout.issues.some(({ code, path }) =>
+      code === 'unverified-input-link' && path === 'node_modules/probe'));
+    assert.equal(realpathSync(relay), good);
+  });
+}

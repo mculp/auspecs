@@ -47,10 +47,6 @@ function parseDiff(output) {
   return changes;
 }
 
-export function ignoredPaths(root) {
-  return paths(git(root, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard'));
-}
-
 export function repositoryRoot(start) {
   return realpathSync(decoder.decode(git(start, 'rev-parse', '--show-toplevel')).replace(/\n$/, ''));
 }

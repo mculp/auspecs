@@ -126,7 +126,7 @@ async function main() {
   const nodeArgs = ['--test', '--test-reporter', reporter];
   const stock = stockSettings(root, env, process.execArgv);
   const result = {
-    version: 3, collector: 'node-shadow-v3', root, checkout: null, base: null,
+    version: 4, collector: 'node-shadow-v4', root, checkout: null, base: null,
     requestedBase: values.base, at: values.at ?? null, node: process.version,
     stock: { ...stock, argv: [process.execPath, ...nodeArgs] }, cpuCount: availableParallelism(),
     timeoutMs: timeout, retries, planning: null, inventory: null, inputIssues: [],

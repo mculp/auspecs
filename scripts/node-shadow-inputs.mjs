@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { ignoredPaths, readChangeSet } from '../src/git.js';
+import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
+import { isAbsolute, parse, relative as relativePath, resolve, sep } from 'node:path';
+import { readChangeSet } from '../src/git.js';
 import { relativeGitPath } from '../src/repo-path.js';
 
 export function stockSettings(root, env, execArgv) {
@@ -27,101 +27,158 @@ export function stockSettings(root, env, execArgv) {
     ['development', 'production', 'test'].includes(env.NODE_ENV) ? env.NODE_ENV : 'set';
   return {
     invocation: ['node', '--test'], nodeEnv, platform: process.platform, arch: process.arch,
-    inputs: ['git-checkout', 'selector-config', 'git-ignored-files'], issues,
+    inputs: ['git-checkout', 'selector-config', 'in-checkout-files-and-directories'], issues,
   };
+}
+
+
+const componentSeparator = process.platform === 'win32' ? /[\\/]/ : '/';
+
+function pathComponents(path) {
+  return path.split(componentSeparator).filter(Boolean);
+}
+
+function relativeTarget(root, target) {
+  const targetRoot = parse(target).root;
+  if (!targetRoot) return null;
+  const rootPrefix = parse(root).root;
+  const original = pathComponents(root.slice(rootPrefix.length));
+  const destination = pathComponents(target.slice(targetRoot.length));
+  const norm = (part) => process.platform === 'win32' ? part.toLowerCase() : part;
+  if (norm(targetRoot) !== norm(rootPrefix) ||
+      original.some((part, index) => destination[index] === undefined || norm(part) !== norm(destination[index]))) return null;
+  return destination.slice(original.length);
+}
+
+function resolveWithin(root, inventory, parts, start = [], active = new Set()) {
+  let here = start.slice();
+  for (const [index, part] of parts.entries()) {
+    if (part === '.') {
+      continue;
+    }
+    if (part === '..') {
+      if (!here.length) return null;
+      here.pop();
+      continue;
+    }
+    here.push(part);
+    const path = here.join('/');
+    const entry = inventory.get(path);
+    if (!entry || entry.kind === 'unsupported') return null;
+    if (entry.kind === 'link') {
+      if (active.has(path)) return null;
+      const absolute = isAbsolute(entry.target);
+      const target = absolute ? relativeTarget(root, entry.target) : pathComponents(entry.target);
+      if (!target || (!absolute && parse(entry.target).root)) return null;
+      active.add(path);
+      here = resolveWithin(root, inventory, target, absolute ? [] : here.slice(0, -1), active);
+      active.delete(path);
+      if (!here) return null;
+    }
+    if (index + 1 < parts.length && inventory.get(here.join('/'))?.kind !== 'directory') return null;
+  }
+  return here;
 }
 
 export function snapshot(root, configPath, at) {
   const changeSet = readChangeSet(root, { base: at ?? 'HEAD', at, verifyWorktree: true, sameCommitCheckout: true });
   const issues = [...changeSet.issues];
-  const hash = createHash('sha256');
+  const contents = createHash('sha256');
   const metadata = createHash('sha256');
-  hash.update(JSON.stringify([changeSet.refs.head, changeSet.digest]));
-  const stats = new Map();
-  const directories = new Map();
+  const inventory = new Map();
+  contents.update(JSON.stringify([changeSet.refs.head, changeSet.digest]));
   const recordMetadata = (path, stat) => {
     metadata.update(JSON.stringify([path, [stat.dev, stat.ino, stat.mode, stat.size,
       stat.mtimeNs, stat.ctimeNs, stat.birthtimeNs].map(String)]));
   };
-  function observedStat(path) {
-    if (!stats.has(path)) {
-      const stat = lstatSync(resolve(root, path), { bigint: true, throwIfNoEntry: false });
-      stats.set(path, stat);
-      if (stat) recordMetadata(path, stat);
-      else metadata.update(JSON.stringify([path, null]));
+  let ignoredCount = 0;
+
+  function walk(path) {
+    const actual = resolve(root, path);
+    if (path && !relativeGitPath(root, actual)) {
+      issues.push({ code: 'unverified-input-path', path });
+      inventory.set(path, { kind: 'unsupported' });
+      return;
     }
-    return stats.get(path);
+    const stat = lstatSync(actual, { bigint: true });
+    recordMetadata(path, stat);
+    if (stat.isDirectory()) {
+      const names = readdirSync(actual).filter((name) => path || name !== '.git').sort();
+      const children = names.map((name) => path ? `${path}/${name}` : name);
+      inventory.set(path, { kind: 'directory', children });
+      contents.update(JSON.stringify([path, 'directory', String(stat.mode), names]));
+      for (const child of children) walk(child);
+    } else if (stat.isSymbolicLink()) {
+      const target = readlinkSync(actual);
+      inventory.set(path, { kind: 'link', target });
+      contents.update(JSON.stringify([path, 'link', target]));
+      if (!changeSet.files.has(path)) ignoredCount++;
+    } else if (stat.isFile()) {
+      inventory.set(path, { kind: 'file' });
+      if (!changeSet.files.has(path)) {
+        ignoredCount++;
+        contents.update(JSON.stringify([path, 'file', String(stat.mode), String(stat.size)]));
+        contents.update(readFileSync(actual));
+      }
+    } else {
+      inventory.set(path, { kind: 'unsupported' });
+      issues.push({ code: 'unverified-input-file', path });
+    }
   }
-  let ignored = [];
+
   try {
-    const configLink = lstatSync(configPath, { bigint: true, throwIfNoEntry: false });
-    if (configLink?.isSymbolicLink()) hash.update(readlinkSync(configPath));
-    if (configLink) {
-      hash.update(readFileSync(configPath));
-      recordMetadata('config', configLink);
-      if (configLink.isSymbolicLink()) recordMetadata('config-target', statSync(configPath, { bigint: true }));
+    walk('');
+    const targets = new Map();
+    for (const [path, entry] of inventory) {
+      if (entry.kind !== 'link') continue;
+      const resolved = resolveWithin(root, inventory, path.split('/'));
+      try {
+        if (resolved && realpathSync(resolve(root, path)) === resolve(root, ...resolved)) {
+          targets.set(path, resolved.join('/'));
+          continue;
+        }
+      } catch {
+        // A broken link failed the final identity check.
+      }
+      issues.push({ code: 'unverified-input-link', path });
     }
 
-    ignored = ignoredPaths(root);
-    const known = new Set([...changeSet.files, ...ignored]);
     const active = new Set();
-    const linkedDirectories = new Map();
-
-    function verifyLink(path) {
-      let target;
-      try { target = relativeGitPath(root, realpathSync(resolve(root, path))); }
-      catch { return false; }
-      if (!target) return false;
-      const stat = observedStat(target);
-      if (stat?.isFile()) return known.has(target);
-      return stat?.isDirectory() && verifyDirectory(target);
-    }
-
-    function verifyDirectory(path) {
-      if (active.has(path)) return false;
-      if (linkedDirectories.has(path)) return linkedDirectories.get(path);
+    const seen = new Set();
+    function checkDirectory(path) {
+      if (seen.has(path)) return;
+      seen.add(path);
       active.add(path);
-      const names = readdirSync(resolve(root, path)).sort();
-      directories.set(path, [String(observedStat(path).mode), names]);
-      const covered = names.every((name) => {
-        const child = `${path}/${name}`;
-        if (!relativeGitPath(root, resolve(root, child))) return false;
-        const stat = observedStat(child);
-        if (stat?.isDirectory()) return verifyDirectory(child);
-        return known.has(child) && (stat?.isFile() || (stat?.isSymbolicLink() && verifyLink(child)));
-      });
+      for (const child of inventory.get(path).children) {
+        const target = targets.get(child) ?? child;
+        if (inventory.get(target)?.kind !== 'directory') continue;
+        if (active.has(target)) issues.push({ code: 'unverified-input-link', path: child });
+        else checkDirectory(target);
+      }
       active.delete(path);
-      linkedDirectories.set(path, covered);
-      return covered;
     }
+    checkDirectory('');
 
-    for (const path of [...known].sort()) {
-      const stat = observedStat(path);
-      if (!stat?.isSymbolicLink()) continue;
-      if (!verifyLink(path)) issues.push({ code: 'unverified-input-link', path });
-    }
-    for (const path of ignored.sort()) {
-      const file = resolve(root, path);
-      const stat = observedStat(path);
-      if (!stat) {
-        issues.push({ code: 'unverified-ignored-file', path });
-        continue;
-      }
-      hash.update(JSON.stringify([path, String(stat.mode), String(stat.size)]));
-      if (stat.isSymbolicLink()) {
-        hash.update(readlinkSync(file));
-      } else if (stat.isFile()) {
-        hash.update(readFileSync(file));
+    const selectorPath = relativeGitPath(root, configPath);
+    const selector = lstatSync(configPath, { bigint: true, throwIfNoEntry: false });
+    if (selector) {
+      // A caller can explicitly supply an external regular config file.
+      const relative = relativePath(root, configPath);
+      const inside = !isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${sep}`);
+      const target = inside && selectorPath ? resolveWithin(root, inventory, selectorPath.split('/')) : null;
+      if ((inside && (!target || inventory.get(target.join('/'))?.kind !== 'file')) ||
+          (!inside && !selector.isFile())) {
+        issues.push({ code: 'unverified-selector-config' });
       } else {
-        issues.push({ code: 'unverified-ignored-file', path });
+        recordMetadata('config', selector);
+        contents.update(readFileSync(configPath));
       }
     }
-    hash.update(JSON.stringify([...directories.entries()].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)));
   } catch (error) {
     issues.push({ code: 'unverified-inputs', detail: error.code ?? 'input-snapshot-error' });
   }
   return {
-    head: changeSet.refs.head, digest: hash.digest('hex'), metadataDigest: metadata.digest('hex'),
-    ignoredCount: ignored.length, issues,
+    head: changeSet.refs.head, digest: contents.digest('hex'), metadataDigest: metadata.digest('hex'),
+    ignoredCount, issues,
   };
 }
