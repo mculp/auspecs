@@ -1,6 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import { closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { closeSync, constants, copyFileSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync,
+  readFileSync, readSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { fingerprint, isRepoPath } from './planner.js';
 import { gitMarker } from './repo-path.js';
@@ -70,6 +72,10 @@ function diff(git, ...range) {
 
 function commit(git, ref) {
   return decoder.decode(git(['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`])).trim();
+}
+
+function commitConfigBlob(git, tip, path) {
+  return decoder.decode(git(['rev-parse', '--verify', '--end-of-options', `${tip}:${path}`])).trim();
 }
 
 function uniqueMergeBase(git, base, head) {
@@ -174,9 +180,57 @@ function verifyAuditConfig(git, { auditedAt, head, configPath, tracked, changes,
   if (tracked.has(configPath) && parents.length === 1 && parents[0] === auditedAt && !others.length &&
       recorded?.status === 'A' && !recorded.special && !recorded.from) {
     auditChanges.splice(index, 1);
-    return;
+    return true;
   }
   issues.push({ code: 'scope-audit-drift', path: configPath, detail: auditedAt });
+}
+
+function cumulativeChanges(git, auditedAt, tip, net, introducedConfig) {
+  // Inspect each parent diff, including changes later reverted. Renames appear
+  // as deletions and additions so their old paths stay visible.
+  const history = parseDiff(git(['log', '--format=', '--full-history', '--diff-merges=separate', '--root',
+    '--raw', '-z', '--no-abbrev', '--no-renames', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none',
+    '--no-notes', '--no-show-signature', '--no-decorate', '--no-color', `${auditedAt}..${tip}`, '--']));
+  const changes = [...net, ...history].filter(({ path }) => path !== introducedConfig);
+  return [...new Map(changes.map((change) => [JSON.stringify(change), change])).values()];
+}
+
+export async function withPredecessorSnapshot(root, changeSet, inspect) {
+  const git = gitRunner(root, true);
+  const dir = mkdtempSync(join(tmpdir(), 'auspex-predecessor-'));
+  try {
+    const snapshot = realpathSync(dir);
+    const files = new Set();
+    const edited = new Set(changeSet.changes.flatMap(({ path, from }) => from ? [path, from] : [path]));
+    const algorithm = decoder.decode(git(['rev-parse', '--show-object-format'])).trim();
+    const buffer = Buffer.alloc(64 * 1024);
+    for (const entry of paths(git(['ls-tree', '-r', '-z', '--full-tree', changeSet.refs.mergeBase]))) {
+      const match = /^(100644|100755) blob ([a-f0-9]+)\t([\s\S]+)$/.exec(entry);
+      if (!match) throw new Error('Unsupported predecessor tree entry.');
+      const [, mode, oid, path] = match;
+      if (!isRepoPath(path) || /[\\:]|(?:^|\/)\.git(?:\/|$)/i.test(path) ||
+          (process.platform === 'win32' && path.split('/').some((part) =>
+            /[<>"|?*\x01-\x1f]|[ .]$|^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:[ .]|$)/i.test(part)))) {
+        throw new Error('Invalid predecessor path.');
+      }
+      const target = resolve(snapshot, path);
+      mkdirSync(dirname(target), { recursive: true });
+      if (edited.has(path)) {
+        writeFileSync(target, git(['cat-file', 'blob', oid]), { flag: 'wx', mode: Number.parseInt(mode, 8) & 0o777 });
+      } else {
+        const source = resolve(root, path);
+        if (!lstatSync(source).isFile() || realpathSync(source) !== source) throw new Error('Invalid checkout file.');
+        copyFileSync(source, target, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+      }
+      if (realpathSync(target) !== target || rawBlobId(target, algorithm, buffer) !== oid) {
+        throw new Error('Predecessor file differs from its Git blob.');
+      }
+      files.add(path);
+    }
+    return await inspect(snapshot, files);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 export function readChangeSet(root, {
@@ -283,7 +337,29 @@ export function readChangeSet(root, {
         git(['merge-base', '--is-ancestor', auditedAt, refs.head]);
         auditDiff = diff(git, auditedAt, refs.head);
         auditChanges.push(...parseDiff(auditDiff), ...workspaceChanges);
-        verifyAuditConfig(git, { auditedAt, head: refs.head, configPath, tracked, changes, auditChanges, issues });
+        const introduced = verifyAuditConfig(git, {
+          auditedAt, head: refs.head, configPath, tracked, changes, auditChanges, issues,
+        });
+        if (ci && !issues.length) {
+          const predecessor = refs.mergeBase;
+          git(['merge-base', '--is-ancestor', auditedAt, predecessor]);
+          const configBlob = configPath && tracked.get(configPath);
+          if (!configBlob || commitConfigBlob(git, predecessor, configPath) !== configBlob) {
+            issues.push({ code: 'scope-audit-drift', path: configPath ?? undefined, detail: auditedAt });
+          } else {
+            const introducedConfig = introduced ? configPath : undefined;
+            const headChanges = cumulativeChanges(git, auditedAt, refs.head, auditChanges, introducedConfig);
+            const historyPaths = new Set(headChanges.map(({ path }) => path));
+            if (changes.some(({ path, from }) => !historyPaths.has(path) || (from && !historyPaths.has(from)))) {
+              throw new Error('Event paths are missing from the scope history.');
+            }
+            result.ciScope = {
+              head: headChanges,
+              predecessor: cumulativeChanges(git, auditedAt, predecessor,
+                parseDiff(diff(git, auditedAt, predecessor)), introducedConfig),
+            };
+          }
+        }
       } catch {
         issues.push({ code: 'scope-audit-unavailable', detail: auditedAt });
       }
@@ -312,6 +388,7 @@ export function readChangeSet(root, {
     result.digest = fingerprint([
       committed.toString('base64'), staged.toString('base64'), unstaged.toString('base64'),
       untracked, fileDigests, ...(auditDiff ? [auditDiff.toString('base64')] : []),
+      ...(result.ciScope ? [result.ciScope] : []),
     ]);
   } catch {
     issues.push({ code: 'incomplete-diff' });

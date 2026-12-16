@@ -2,8 +2,9 @@ import { ancestor } from 'acorn-walk';
 import { isBuiltin } from 'node:module';
 import { posix, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { withPredecessorSnapshot } from './git.js';
 import { nodeImportGraph } from './node-graph.js';
-import { fingerprint, isRepoPath } from './planner.js';
+import { createPlan, fingerprint, isRepoPath } from './planner.js';
 import { relativeGitPath, verifiedFile } from './repo-path.js';
 
 const harmlessBuiltins = new Set(['assert', 'assert/strict', 'buffer', 'path', 'path/posix',
@@ -199,4 +200,28 @@ export async function scopedImportGraph({ root, scope, changeSet, policy }) {
     }
   }
   return { version: `${version}/${graph.version}`, edges: graph.edges, issues, potentialEdges, potentialReads, outsideScope };
+}
+
+export async function ciScopedImportGraph({ root, scope, changeSet, checks, policy }) {
+  async function prove(snapshot, files, changes) {
+    const cumulative = { ...changeSet, files, changes, auditChanges: changes };
+    const provider = await scopedImportGraph({ root: snapshot, scope, changeSet: cumulative, policy });
+    const validation = createPlan({ changeSet: cumulative, checks, policy, scope, providers: [provider] });
+    return { provider, issues: validation.fallback };
+  }
+
+  const { head, predecessor } = changeSet.ciScope;
+  const result = await prove(root, changeSet.files, head);
+  // An empty history means the predecessor has the audited tree apart from
+  // the verified config introduction. There is no predecessor drift to prove.
+  if (!result.issues.length && predecessor.length) {
+    try {
+      const proof = await withPredecessorSnapshot(root, changeSet,
+        (snapshot, files) => prove(snapshot, files, predecessor));
+      result.issues.push(...proof.issues);
+    } catch {
+      result.issues.push({ code: 'scope-predecessor-unavailable', detail: changeSet.refs.mergeBase });
+    }
+  }
+  return result;
 }

@@ -8,7 +8,7 @@ import { readChangeSet, repositoryRoot } from '../src/git.js';
 import { nodeImportGraph } from '../src/node-graph.js';
 import { createPlan } from '../src/planner.js';
 import { relativeGitPath } from '../src/repo-path.js';
-import { readScope, scopedImportGraph } from '../src/scope.js';
+import { ciScopedImportGraph, readScope, scopedImportGraph } from '../src/scope.js';
 
 const usage = 'Usage: auspex [--dry | --json] [--root DIR] [--config FILE] ' +
   '[--base REF] [--at REF]\n       or: auspex [--dry | --json] [--root DIR] [--config FILE] ' +
@@ -122,13 +122,22 @@ async function main() {
   }
   const changeSet = readChanges();
   if (scopeIssue) changeSet.issues.push(scopeIssue);
-  flagChangedFiles(changeSet, root, [configPath, configTarget], 'selector-policy');
-  flagChangedFiles(changeSet, root, implementation.map(fileURLToPath), 'selector-implementation');
+  const watched = changeSet.ciScope
+    ? { changes: [...changeSet.changes, ...changeSet.ciScope.head], issues: changeSet.issues }
+    : changeSet;
+  flagChangedFiles(watched, root, [configPath, configTarget], 'selector-policy');
+  flagChangedFiles(watched, root, implementation.map(fileURLToPath), 'selector-implementation');
   const providers = [];
   if (!changeSet.issues.length) {
-    providers.push(scope
-      ? await scopedImportGraph({ root, scope, changeSet, policy })
-      : await nodeImportGraph({ root, checks, files: changeSet.files }));
+    if (changeSet.ciScope) {
+      const { provider, issues } = await ciScopedImportGraph({ root, scope, changeSet, checks, policy });
+      providers.push(provider);
+      changeSet.issues.push(...issues);
+    } else {
+      providers.push(scope
+        ? await scopedImportGraph({ root, scope, changeSet, policy })
+        : await nodeImportGraph({ root, checks, files: changeSet.files }));
+    }
     const recheck = readChanges();
     if (recheck.issues.length || recheck.digest !== changeSet.digest ||
         JSON.stringify(recheck.refs) !== JSON.stringify(changeSet.refs)) {
