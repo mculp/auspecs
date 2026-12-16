@@ -1,0 +1,18 @@
+{
+  "stock": [
+    { "id": "stock-1", "kind": "suite", "seconds": 120.01 },
+    { "id": "stock-2", "kind": "suite", "seconds": 60 },
+    { "id": "stock-2", "kind": "suite", "seconds": 60 },
+    { "id": "stock-retry-1", "kind": "retry", "seconds": 120 },
+    { "id": "shared", "kind": "other", "seconds": 0.01 }
+  ],
+  "candidate": [
+    { "id": "candidate-1", "kind": "suite", "seconds": 59.99 },
+    { "id": "candidate-2", "kind": "suite", "seconds": 60 },
+    { "id": "candidate-planner-1", "kind": "planner", "seconds": 1 },
+    { "id": "candidate-retry-1", "kind": "retry", "seconds": 60 },
+    { "id": "candidate-audit-1", "kind": "audit", "seconds": 0.01 },
+    { "id": "shared", "kind": "other", "seconds": 0.01 },
+    { "id": "candidate-audit-1", "kind": "audit", "seconds": 0.01 }
+  ]
+}

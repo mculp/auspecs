@@ -8,18 +8,19 @@ import { gitMarker } from './repo-path.js';
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const conversionAttributes = new Set(['text', 'crlf', 'eol', 'ident', 'filter', 'working-tree-encoding']);
 
-function runGit(root, args, input) {
-  return execFileSync('git', ['--no-replace-objects', '-c', 'core.fsmonitor=false', ...args], {
+function gitRunner(root, offline = false) {
+  return (args, input) => execFileSync('git', ['--no-replace-objects', '-c', 'core.fsmonitor=false', ...args], {
     cwd: root,
-    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+    env: {
+      ...process.env,
+      GIT_OPTIONAL_LOCKS: '0',
+      // Older Git can ignore GIT_NO_LAZY_FETCH. Block its fetch transports too.
+      ...(offline && { GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '' }),
+    },
     stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
     input,
     maxBuffer: 64 * 1024 * 1024,
   });
-}
-
-function git(root, ...args) {
-  return runGit(root, args);
 }
 
 function paths(output) {
@@ -29,8 +30,8 @@ function paths(output) {
   return value.slice(0, -1).split('\0');
 }
 
-function* indexEntries(root) {
-  for (const entry of paths(git(root, 'ls-files', '-v', '--stage', '-z', '--'))) {
+function* indexEntries(git) {
+  for (const entry of paths(git(['ls-files', '-v', '--stage', '-z', '--']))) {
     const record = /^([a-z]) (\d{6}) ([0-9a-f]+) ([0-3])\t([\s\S]*)$/i.exec(entry);
     if (!record) throw new Error('Unexpected index record.');
     if (!isRepoPath(record[5])) throw new Error('Unexpected index path.');
@@ -57,17 +58,41 @@ function parseDiff(output) {
   return changes;
 }
 
-export function repositoryRoot(start) {
-  return realpathSync(decoder.decode(git(start, 'rev-parse', '--show-toplevel')).replace(/\n$/, ''));
+export function repositoryRoot(start, { offline = false } = {}) {
+  const git = gitRunner(start, offline);
+  return realpathSync(decoder.decode(git(['rev-parse', '--show-toplevel'])).replace(/\n$/, ''));
 }
 
-function diff(root, ...range) {
-  return git(root, 'diff', '--raw', '-z', '--no-abbrev', '--no-ext-diff', '--no-textconv',
-    '--ignore-submodules=none', '--find-renames', ...range, '--');
+function diff(git, ...range) {
+  return git(['diff', '--raw', '-z', '--no-abbrev', '--no-ext-diff', '--no-textconv',
+    '--ignore-submodules=none', '--find-renames', ...range, '--']);
 }
 
-function commit(root, ref) {
-  return decoder.decode(git(root, 'rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`)).trim();
+function commit(git, ref) {
+  return decoder.decode(git(['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`])).trim();
+}
+
+function uniqueMergeBase(git, base, head) {
+  const bases = decoder.decode(git(['merge-base', '--all', base, head])).trim().split('\n');
+  if (bases.length !== 1) throw new Error('Ambiguous merge base.');
+  return bases[0];
+}
+
+function ciHistoryIssue(root, git, { base, head }) {
+  try {
+    const grafts = decoder.decode(git(['rev-parse', '--git-path', 'info/grafts'])).replace(/\n$/, '');
+    if (process.env.GIT_GRAFT_FILE !== undefined || process.env.GIT_SHALLOW_FILE !== undefined ||
+        lstatSync(resolve(root, grafts), { throwIfNoEntry: false })) return 'ci-history-unverified';
+    if (decoder.decode(git(['rev-parse', '--is-shallow-repository'])).trim() !== 'false') {
+      return 'shallow-history';
+    }
+    if (commit(git, base) !== base || commit(git, head) !== head) return 'ci-history-unverified';
+    // Merge-base alone can succeed before reaching a missing parent. Walk both
+    // histories with the commit graph cache disabled to check the objects.
+    git(['-c', 'core.commitGraph=false', 'rev-list', '--quiet', base, head, '--']);
+  } catch {
+    return 'ci-history-unverified';
+  }
 }
 
 export function readSubmoduleCheckout(root, oid, pinned) {
@@ -100,29 +125,29 @@ function rawBlobId(file, algorithm, buffer) {
   }
 }
 
-function verifyStatSettings(root, issues) {
-  const checkStat = decoder.decode(git(root, 'config', '--null', '--default=default', '--get', 'core.checkStat'));
+function verifyStatSettings(git, issues) {
+  const checkStat = decoder.decode(git(['config', '--null', '--default=default', '--get', 'core.checkStat']));
   if (checkStat.toLowerCase() !== 'default\0') {
     issues.push({ code: 'relaxed-git-stat', detail: 'core.checkStat' });
   }
   for (const detail of ['core.trustctime', 'core.fileMode']) {
-    const enabled = decoder.decode(git(root, 'config', '--null', '--type=bool', '--default=true', '--get', detail));
+    const enabled = decoder.decode(git(['config', '--null', '--type=bool', '--default=true', '--get', detail]));
     if (enabled !== 'true\0') issues.push({ code: 'relaxed-git-stat', detail });
   }
 }
 
-function verifyCheckoutBytes(root, tracked, issues, code, changedBytes = new Set()) {
+function verifyCheckoutBytes(root, git, tracked, issues, code, changedBytes = new Set()) {
   if (!tracked.size) return;
   const input = `${[...tracked.keys()].join('\0')}\0`;
-  const attributes = paths(runGit(root, ['check-attr', '--all', '--stdin', '-z'], input));
+  const attributes = paths(git(['check-attr', '--all', '--stdin', '-z'], input));
   if (attributes.length % 3 !== 0) throw new Error('Incomplete Git attributes.');
-  const autocrlf = decoder.decode(git(root, 'config', '--default=false', '--get', 'core.autocrlf')).trim();
+  const autocrlf = decoder.decode(git(['config', '--default=false', '--get', 'core.autocrlf'])).trim();
   const candidates = new Set(/^(?:false|no|off|0)$/i.test(autocrlf) ? [] : tracked.keys());
   for (let i = 0; i < attributes.length; i += 3) {
     if (conversionAttributes.has(attributes[i + 1])) candidates.add(attributes[i]);
   }
   if (!candidates.size) return;
-  const algorithm = decoder.decode(git(root, 'rev-parse', '--show-object-format')).trim();
+  const algorithm = decoder.decode(git(['rev-parse', '--show-object-format'])).trim();
   const buffer = Buffer.alloc(64 * 1024);
   for (const path of candidates) {
     if (changedBytes.has(path)) continue;
@@ -134,11 +159,11 @@ function verifyCheckoutBytes(root, tracked, issues, code, changedBytes = new Set
   }
 }
 
-function verifyAuditConfig(root, { auditedAt, head, configPath, tracked, changes, auditChanges, issues }) {
+function verifyAuditConfig(git, { auditedAt, head, configPath, tracked, changes, auditChanges, issues }) {
   if (!configPath || changes.some(({ path, from }) => path === configPath || from === configPath)) return;
-  const history = decoder.decode(git(root, 'log', '--full-history', '-m',
+  const history = decoder.decode(git(['log', '--full-history', '-m',
     '--no-patch', '--no-notes', '--no-show-signature', '--format=%H %P',
-    `${auditedAt}..${head}`, '--', `:(literal)${configPath}`)).trim();
+    `${auditedAt}..${head}`, '--', `:(literal)${configPath}`])).trim();
   const [entry, ...others] = history ? history.split('\n') : [];
   const parents = entry?.split(' ').slice(1) ?? [];
   const index = auditChanges.findIndex(({ path }) => path === configPath);
@@ -155,41 +180,61 @@ function verifyAuditConfig(root, { auditedAt, head, configPath, tracked, changes
 }
 
 export function readChangeSet(root, {
-  base = 'origin/main', at, auditedAt, configPath, verifyWorktree = false, sameCommitCheckout = false,
+  base = 'origin/main', at, auditedAt, configPath, verifyWorktree = false, sameCommitCheckout = false, ci,
 } = {}) {
+  const git = gitRunner(root, Boolean(ci));
+  if (ci) {
+    base = ci.base ?? null;
+    at = ci.head ?? null;
+  }
   const refs = {
-    mode: at === undefined ? 'worktree' : 'commit',
+    mode: ci ? (ci.name ? `ci-${ci.name}` : 'ci') : (at === undefined ? 'worktree' : 'commit'),
     baseRef: base,
     headRef: at ?? 'HEAD',
     base: null,
     head: null,
     mergeBase: null,
+    ...(ci?.policy && { policy: ci.policy }),
   };
   const issues = [];
   const changes = [];
   const files = new Set();
   const gitlinks = new Map();
-  let digest = null;
   const auditChanges = [];
+  const result = { refs, changes, issues, digest: null, files, gitlinks,
+    ...(auditedAt !== undefined && { auditChanges }) };
   const scopedWorktree = at === undefined && auditedAt !== undefined;
   const verifyWorkspaceBytes = at === undefined && (scopedWorktree || verifyWorktree);
   const verifyCheckout = at !== undefined || verifyWorkspaceBytes;
+  function fallback(code) {
+    issues.push({ code });
+    return result;
+  }
   try {
-    const checkedOut = commit(root, 'HEAD');
-    refs.head = at === undefined ? checkedOut : commit(root, at);
-    refs.base = commit(root, base);
-    if (!(sameCommitCheckout && refs.base === refs.head) &&
-        decoder.decode(git(root, 'rev-parse', '--is-shallow-repository')).trim() === 'true') {
+    if (ci) {
+      const issue = ci.issue?.code ?? ciHistoryIssue(root, git, ci);
+      if (issue) return fallback(issue);
+    }
+    const checkedOut = commit(git, 'HEAD');
+    refs.head = at === undefined ? checkedOut : commit(git, at);
+    refs.base = commit(git, base);
+    if (!ci && !(sameCommitCheckout && refs.base === refs.head) &&
+        decoder.decode(git(['rev-parse', '--is-shallow-repository'])).trim() === 'true') {
       issues.push({ code: 'shallow-history' });
     }
-    const bases = decoder.decode(git(root, 'merge-base', '--all', refs.base, refs.head)).trim().split('\n');
-    if (bases.length !== 1) throw new Error('Ambiguous merge base.');
-    [refs.mergeBase] = bases;
-    if (verifyCheckout) verifyStatSettings(root, issues);
+    try {
+      refs.mergeBase = uniqueMergeBase(git, refs.base, refs.head);
+    } catch (error) {
+      if (ci) return fallback('ci-ancestry-unverified');
+      throw error;
+    }
+    if (ci?.name === 'push' && refs.mergeBase !== refs.base) return fallback('ci-ancestry-unverified');
+    if (ci && refs.mergeBase !== ci.predecessor) return fallback('ci-predecessor-sha-mismatch');
+    if (verifyCheckout) verifyStatSettings(git, issues);
 
     // Lowercase index tags mark assume-unchanged paths. S marks skip-worktree.
     const tracked = new Map();
-    for (const [tag, mode, oid, stage, path] of indexEntries(root)) {
+    for (const [tag, mode, oid, stage, path] of indexEntries(git)) {
       if (/^[a-zS]$/.test(tag)) issues.push({ code: 'incomplete-index', path });
       if (stage === '0' && ['100644', '100755'].includes(mode)) tracked.set(path, oid);
       if (stage === '0' && mode === '160000') gitlinks.set(path, oid);
@@ -200,19 +245,19 @@ export function readChangeSet(root, {
       }
       files.add(path);
     }
-    const untracked = paths(git(root, 'ls-files', '--others', '--exclude-standard', '-z'));
+    const untracked = paths(git(['ls-files', '--others', '--exclude-standard', '-z']));
     for (const path of untracked) {
       if (!isRepoPath(path)) throw new Error('Unexpected untracked path.');
       files.add(path);
     }
-    const committed = diff(root, refs.mergeBase, refs.head);
-    const staged = diff(root, '--cached', checkedOut);
-    const unstaged = diff(root);
+    const committed = diff(git, refs.mergeBase, refs.head);
+    const staged = diff(git, '--cached', checkedOut);
+    const unstaged = diff(git);
     if (at !== undefined && checkedOut !== refs.head) issues.push({ code: 'snapshot-not-checked-out' });
     if (at !== undefined && (staged.length || unstaged.length || untracked.length)) {
       issues.push({ code: 'snapshot-worktree-dirty' });
     }
-    if (at !== undefined && !issues.length) verifyCheckoutBytes(root, tracked, issues, 'snapshot-converted-bytes');
+    if (at !== undefined && !issues.length) verifyCheckoutBytes(root, git, tracked, issues, 'snapshot-converted-bytes');
     const workspaceBytes = new Set(untracked);
     changes.push(...parseDiff(committed));
     const workspaceChanges = [];
@@ -228,17 +273,17 @@ export function readChangeSet(root, {
       // The runner sees the checkout even when Git recorded normalized bytes
       // in the index or commit. Hash requested files before trusting them.
       for (const path of changedPaths) workspaceBytes.add(path);
-      if (!issues.length) verifyCheckoutBytes(root, tracked, issues, 'worktree-converted-bytes', workspaceBytes);
+      if (!issues.length) verifyCheckoutBytes(root, git, tracked, issues, 'worktree-converted-bytes', workspaceBytes);
     }
 
     let auditDiff;
     if (auditedAt !== undefined) {
       try {
-        if (commit(root, auditedAt) !== auditedAt) throw new Error('Expected a full audit commit ID.');
-        git(root, 'merge-base', '--is-ancestor', auditedAt, refs.head);
-        auditDiff = diff(root, auditedAt, refs.head);
+        if (commit(git, auditedAt) !== auditedAt) throw new Error('Expected a full audit commit ID.');
+        git(['merge-base', '--is-ancestor', auditedAt, refs.head]);
+        auditDiff = diff(git, auditedAt, refs.head);
         auditChanges.push(...parseDiff(auditDiff), ...workspaceChanges);
-        verifyAuditConfig(root, { auditedAt, head: refs.head, configPath, tracked, changes, auditChanges, issues });
+        verifyAuditConfig(git, { auditedAt, head: refs.head, configPath, tracked, changes, auditChanges, issues });
       } catch {
         issues.push({ code: 'scope-audit-unavailable', detail: auditedAt });
       }
@@ -264,12 +309,12 @@ export function readChangeSet(root, {
     for (const change of changes) {
       if (change.special) issues.push({ code: 'special-file', path: change.path });
     }
-    digest = fingerprint([
+    result.digest = fingerprint([
       committed.toString('base64'), staged.toString('base64'), unstaged.toString('base64'),
       untracked, fileDigests, ...(auditDiff ? [auditDiff.toString('base64')] : []),
     ]);
   } catch {
     issues.push({ code: 'incomplete-diff' });
   }
-  return { refs, changes, issues, digest, files, gitlinks, ...(auditedAt !== undefined && { auditChanges }) };
+  return result;
 }
