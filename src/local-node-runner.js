@@ -8,17 +8,24 @@ function testPaths(paths) {
     isRepoPath(path) && !path.startsWith('-') && !/[:*?()[\]{}\\\x00-\x1f\x7f]|(?:^|\/)(?:\.git|node_modules)(?:\/|$)/i.test(path));
 }
 
-// The caller runs in the verified checkout and can consume the stream with
-// a Node test reporter to keep diagnostics and timings for each group.
-export async function runNodeTestGroup({ paths, concurrency, signal, report }) {
+// Keep ownership of the stream so a reporting error cannot leave a group
+// running while the complete suite starts.
+export async function runNodeTestGroup({ paths, concurrency, signal, onEvent }) {
   if (!testPaths(paths) || !paths.length) throw new Error('Expected nonempty, literal Node test paths.');
   const stream = run({ files: paths.map((path) => resolve(path)), concurrency, isolation: 'process', signal });
   let summary;
-  stream.on('test:summary', (event) => {
-    if (!event.file) summary = event;
-  });
-  if (report) await report(stream);
-  else for await (const _event of stream) { /* Drain the runner. */ }
+  let reportingError;
+  for await (const event of stream) {
+    if (event.type === 'test:summary' && !event.data.file) summary = event.data;
+    if (onEvent && !reportingError) {
+      try {
+        await onEvent(event);
+      } catch (error) {
+        reportingError = { error };
+      }
+    }
+  }
+  if (reportingError) throw reportingError.error;
   if (!summary) throw new Error('Node did not report a complete test result.');
   return summary;
 }

@@ -125,12 +125,22 @@ test('concurrent Node groups report their own test counts and failures', (t) => 
   t.after(() => rmSync(root, { force: true, recursive: true }));
   writeFileSync(join(root, 'pass.test.mjs'), "import test from 'node:test'; test('first', () => {});\n");
   writeFileSync(join(root, 'fail.test.mjs'), "import test from 'node:test'; test('second', () => { throw new Error('deliberate'); });\n");
+  writeFileSync(join(root, 'reported.test.mjs'), `
+    import test from 'node:test';
+    import { writeFileSync } from 'node:fs';
+    test('complete despite reporter error', () => writeFileSync('reporting-fixture-done', 'done'));
+  `);
   const runner = new URL('../src/local-node-runner.js', import.meta.url).href;
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
   const script = join(root, 'run.mjs');
   writeFileSync(script, `
+    import assert from 'node:assert/strict';
+    import { existsSync } from 'node:fs';
     import { runNodeTestGroup } from ${JSON.stringify(runner)};
+    await assert.rejects(runNodeTestGroup({paths: ['reported.test.mjs'], concurrency: 1,
+      onEvent() { throw new Error('fixture reporter failed'); }}), /fixture reporter failed/);
+    assert.ok(existsSync('reporting-fixture-done'));
     const results = await Promise.all(['pass.test.mjs', 'fail.test.mjs'].map((path) =>
       runNodeTestGroup({ paths: [path], concurrency: 1 })));
     console.log(JSON.stringify(results));
