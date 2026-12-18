@@ -1,4 +1,4 @@
-import { ancestor, full, fullAncestor } from 'acorn-walk';
+import { full, fullAncestor } from 'acorn-walk';
 import { lstatSync, statSync } from 'node:fs';
 import { isBuiltin } from 'node:module';
 import { join, posix, resolve } from 'node:path';
@@ -173,11 +173,12 @@ function readsChangedAlias(root, file, relative, changed) {
 
 // Scope v1 verifies ordinary ESM and literal repository reads. Other I/O
 // and loader behavior still have their full-suite route.
-function auditRuntime(ast, file, root, files, inspectLinks, changed) {
+function auditRuntime(ast, file, dependencies, root, files, inspectLinks, changed) {
   const reads = [];
   const issues = [];
   const linkedReads = [];
   const deferred = [];
+  const { bindings, record } = importBindings(dependencies);
   const exportsByStatement = new Map();
   const fail = (detail, ancestors) => {
     const issue = { code: 'scope-unverified-runtime', path: file, detail };
@@ -193,7 +194,7 @@ function auditRuntime(ast, file, root, files, inspectLinks, changed) {
   };
   if (ast.sourceType !== 'module') {
     fail('CommonJS');
-    return { reads, issues, linkedReads, deferred };
+    return { reads, issues, linkedReads, deferred, bindings, visitors: {} };
   }
   const readBindings = new Set();
   const filesystemBindings = new Set();
@@ -216,18 +217,29 @@ function auditRuntime(ast, file, root, files, inspectLinks, changed) {
     const name = request.replace(/^node:/, '');
     if (!harmlessBuiltins.has(name) && !(name === 'fs' && allowRead)) fail(request);
   }
-  ancestor(ast, {
+  const visitors = {
     ImportDeclaration(node) {
       checkBuiltin(node, true);
       if (node.specifiers.some(({ local }) => local.name === 'URL')) fail('shadowed URL');
+      const names = node.specifiers.map(({ type, imported }) =>
+        type === 'ImportDefaultSpecifier' ? 'default' :
+          type === 'ImportSpecifier' ? (imported.name ?? imported.value) : null);
+      record(node.source, names.includes(null) ? null : names);
     },
-    ImportExpression: (node) => checkBuiltin(node),
+    ImportExpression(node) {
+      checkBuiltin(node);
+      record(node.source, null);
+    },
     ExportNamedDeclaration(node) {
       checkBuiltin(node);
       if (!node.source && node.specifiers.some(({ local }) =>
         readBindings.has(local.name) || filesystemBindings.has(local.name))) fail('fs export');
+      record(node.source, null);
     },
-    ExportAllDeclaration: (node) => checkBuiltin(node),
+    ExportAllDeclaration(node) {
+      checkBuiltin(node);
+      record(node.source, null);
+    },
     VariablePattern(node) {
       if (node.name === 'URL' || readBindings.has(node.name) || filesystemBindings.has(node.name)) {
         fail(`shadowed ${node.name}`);
@@ -260,8 +272,8 @@ function auditRuntime(ast, file, root, files, inspectLinks, changed) {
       if (!requests.length) fail(binding);
       for (const relative of requests) verifyRead(relative, binding);
     },
-  });
-  return { reads, issues, linkedReads, deferred };
+  };
+  return { reads, issues, linkedReads, deferred, bindings, visitors };
 
   function verifyRead(relative, binding) {
     const target = readTarget(relative, root, file);
@@ -346,7 +358,7 @@ function runtimeExports(ast, ancestors) {
   }
 }
 
-function importBindings(ast, dependencies) {
+function importBindings(dependencies) {
   const imports = new Map();
   // An edge with unknown binding use, such as a namespace import, stays open.
   const bindings = new Map();
@@ -365,18 +377,7 @@ function importBindings(ast, dependencies) {
       else bindings.set(path, new Set([...(bindings.get(path) ?? []), ...names]));
     }
   }
-  ancestor(ast, {
-    ImportDeclaration({ source, specifiers }) {
-      const names = specifiers.map(({ type, imported }) =>
-        type === 'ImportDefaultSpecifier' ? 'default' :
-          type === 'ImportSpecifier' ? (imported.name ?? imported.value) : null);
-      record(source, names.includes(null) ? null : names);
-    },
-    ImportExpression: ({ source }) => record(source, null),
-    ExportNamedDeclaration: ({ source }) => record(source, null),
-    ExportAllDeclaration: ({ source }) => record(source, null),
-  });
-  return bindings;
+  return { bindings, record };
 }
 
 function activeRuntimeIssues(edges, roots, bindings, deferred) {
@@ -427,18 +428,26 @@ export async function scopedImportGraph({ root, scope, changeSet, policy, inspec
   }
   const scopedBindings = new Map();
   const scopedDeferred = [];
+  // Both passes independently resolve and audit imports. They can share a
+  // parsed tree only when the second source read and package type match.
+  const syntaxCache = touched.size ? new Map() : undefined;
   const graph = await nodeImportGraph({
-    root, checks: mappedChecks, files,
-    sourceAudit(ast, file, dependencies) {
-      const runtime = auditRuntime(ast, file, root, files, inspectLinks);
-      issues.push(...runtime.issues);
-      scopedBindings.set(file, importBindings(ast, dependencies));
-      scopedDeferred.push(...runtime.deferred);
-      for (const path of runtime.reads) {
-        if (!readRules.some(({ glob, readers }) => readers.includes(file) && posix.matchesGlob(path, glob))) {
-          issues.push({ code: 'scope-unverified-read', path, from: file });
-        }
-      }
+    root, checks: mappedChecks, files, syntaxCache, rememberSyntax: Boolean(syntaxCache),
+    extendAudit(ast, file, dependencies) {
+      const runtime = auditRuntime(ast, file, dependencies, root, files, inspectLinks);
+      return {
+        visitors: runtime.visitors,
+        finish() {
+          issues.push(...runtime.issues);
+          scopedBindings.set(file, runtime.bindings);
+          scopedDeferred.push(...runtime.deferred);
+          for (const path of runtime.reads) {
+            if (!readRules.some(({ glob, readers }) => readers.includes(file) && posix.matchesGlob(path, glob))) {
+              issues.push({ code: 'scope-unverified-read', path, from: file });
+            }
+          }
+        },
+      };
     },
   });
   issues.push(...graph.issues, ...activeRuntimeIssues(graph.edges, mappedChecks, scopedBindings, scopedDeferred));
@@ -456,14 +465,19 @@ export async function scopedImportGraph({ root, scope, changeSet, policy, inspec
     const inventoryBindings = new Map();
     const inventoryDeferred = [];
     const inventoryGraph = await nodeImportGraph({
-      root, checks: inventory, files,
-      sourceAudit(ast, file, dependencies) {
-        const runtime = auditRuntime(ast, file, root, files, inspectLinks, changed);
-        potentialReads.push(...runtime.reads.filter((path) => touched.has(path)).map((path) => [file, path]));
-        outsideScope.push(...runtime.issues);
-        inventoryBindings.set(file, importBindings(ast, dependencies));
-        inventoryDeferred.push(...runtime.deferred);
-        issues.push(...runtime.linkedReads);
+      root, checks: inventory, files, syntaxCache,
+      extendAudit(ast, file, dependencies) {
+        const runtime = auditRuntime(ast, file, dependencies, root, files, inspectLinks, changed);
+        return {
+          visitors: runtime.visitors,
+          finish() {
+            potentialReads.push(...runtime.reads.filter((path) => touched.has(path)).map((path) => [file, path]));
+            outsideScope.push(...runtime.issues);
+            inventoryBindings.set(file, runtime.bindings);
+            inventoryDeferred.push(...runtime.deferred);
+            issues.push(...runtime.linkedReads);
+          },
+        };
       },
     });
     outsideScope.push(...activeRuntimeIssues(inventoryGraph.edges, inventory, inventoryBindings, inventoryDeferred));

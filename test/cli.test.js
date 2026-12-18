@@ -53,6 +53,28 @@ function fixture(t) {
   return { root, config, git, write, run, json: (...args) => JSON.parse(run('--json', ...args)) };
 }
 
+test('the inventory reparses a module whose bytes changed after the scoped pass', (t) => {
+  const { root, config } = fixture(t);
+  const runner = join(dirname(config), 'inspect.mjs');
+  const graphUrl = new URL('../src/node-graph.js', import.meta.url).href;
+  writeFileSync(runner, `
+    import { writeFileSync, realpathSync } from 'node:fs';
+    import { nodeImportGraph } from ${JSON.stringify(graphUrl)};
+    const root = realpathSync(process.cwd());
+    const syntaxCache = new Map();
+    const options = { root, syntaxCache, checks: [{ path: 'other.test.js' }],
+      files: new Set(['other.test.js', 'lib.js', 'package.json']) };
+    writeFileSync('other.test.js', "const file = './lib.js'; void file;".padEnd(64));
+    const first = await nodeImportGraph({ ...options, rememberSyntax: true });
+    writeFileSync('other.test.js', "const file = './lib.js'; await import(file);".padEnd(64));
+    const second = await nodeImportGraph(options);
+    console.log(JSON.stringify({ first: first.issues, second: second.issues }));
+  `);
+  const { first, second } = JSON.parse(execFileSync(process.execPath, [runner], { cwd: root, encoding: 'utf8' }));
+  assert.deepEqual(first, []);
+  assert.ok(second.some(({ code, path }) => code === 'computed-import' && path === 'other.test.js'));
+});
+
 function ciFixture(t) {
   const repo = fixture(t);
   const { config, git, write, json } = repo;

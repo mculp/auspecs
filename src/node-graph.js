@@ -60,6 +60,17 @@ function parseJavaScript(source, extension, packageType) {
   }
 }
 
+function verifiedSyntax(file, source, extension, packageType, syntaxCache, rememberSyntax) {
+  const cached = syntaxCache?.get(file);
+  if (cached) {
+    syntaxCache.delete(file);
+    if (cached.source === source && cached.packageType === packageType) return cached.ast;
+  }
+  const ast = parseJavaScript(source, extension, packageType);
+  if (rememberSyntax) syntaxCache?.set(file, { source, packageType, ast });
+  return ast;
+}
+
 function packageTypeAt(root, directory, files, cache) {
   if (cache.has(directory)) return cache.get(directory);
   const path = posix.join(directory, 'package.json');
@@ -145,13 +156,14 @@ function bindsConstructorInstance(node, ancestors) {
 
 // The cruiser can recover from invalid syntax and can silently omit computed
 // loads. Check whether each dependency we find with the strict AST was extracted.
-function auditSource(root, source, file, dependencies, issues, packageType, esmRequests, files, sourceAudit) {
+function auditSource({ root, source, file, dependencies, issues, packageType, esmRequests, files,
+  sourceAudit, extendAudit, syntaxCache, rememberSyntax }) {
   const extension = extname(file);
   if (extension === '.json') {
     JSON.parse(source);
     return;
   }
-  const ast = parseJavaScript(source, extension, packageType);
+  const ast = verifiedSyntax(file, source, extension, packageType, syntaxCache, rememberSyntax);
   sourceAudit?.(ast, file, dependencies);
   const commonJS = ast.sourceType === 'script';
   const specifiers = new Map(dependencies.map((dep) => [`${dep.moduleSystem} ${dep.module}`, dep]));
@@ -195,7 +207,7 @@ function auditSource(root, source, file, dependencies, issues, packageType, esmR
   const esm = ({ source: request }) => {
     if (request) check(request, 'es6');
   };
-  ancestor(ast, {
+  const visitors = {
     ImportDeclaration(node) {
       for (const { local } of node.specifiers) {
         if (commonJSBindings.has(local.name)) unverifiedLoader(local.name);
@@ -254,10 +266,20 @@ function auditSource(root, source, file, dependencies, issues, packageType, esmR
         check(node.arguments[0], 'cjs');
       }
     },
-  });
+  };
+  const extensionAudit = extendAudit?.(ast, file, dependencies);
+  for (const [type, visit] of Object.entries(extensionAudit?.visitors ?? {})) {
+    const visitImport = visitors[type];
+    visitors[type] = visitImport ? (node, state, ancestors) => {
+      visitImport(node, state, ancestors);
+      visit(node, state, ancestors);
+    } : visit;
+  }
+  ancestor(ast, visitors);
+  extensionAudit?.finish();
 }
 
-export async function nodeImportGraph({ root, checks, files, sourceAudit }) {
+export async function nodeImportGraph({ root, checks, files, sourceAudit, extendAudit, syntaxCache, rememberSyntax }) {
   const edges = [];
   const issues = [];
   const entries = [];
@@ -301,8 +323,9 @@ export async function nodeImportGraph({ root, checks, files, sourceAudit }) {
       }
       try {
         const type = extname(path) === '.js' ? packageTypeAt(root, posix.dirname(path), files, packageTypes) : undefined;
-        auditSource(root, readFileSync(resolve(root, path), 'utf8'), path, module.dependencies,
-          issues, type, esmRequests, files, sourceAudit);
+        auditSource({ root, source: readFileSync(resolve(root, path), 'utf8'), file: path,
+          dependencies: module.dependencies, issues, packageType: type, esmRequests, files,
+          sourceAudit, extendAudit, syntaxCache, rememberSyntax });
       } catch {
         issues.push({ code: 'parse-failure', path });
       }
