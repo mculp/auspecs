@@ -1238,6 +1238,33 @@ test('a local helper can expose a reader omitted from the audit', (t) => {
     code === 'scope-undeclared-impact' && path === 'lib.js' && from === 'other.test.js'));
 });
 
+for (const [label, consumer, expected] of [
+  ['an unrelated named import', "import { stable } from './network.js'; export const x = stable;", 'selected'],
+  ['the runtime export', "import { connect } from './network.js'; export const x = connect;", 'full'],
+  ['a namespace import', "import * as net from './network.js'; export const x = net.stable;", 'full'],
+  ['a dynamic import', "const net = await import('./network.js'); export const x = net.stable;", 'full'],
+  ['a re-export', "export { stable as x } from './network.js';", 'full'],
+]) {
+  test(`scoped network audit handles ${label}`, (t) => {
+    const { git, write, json, selection, save } = scopedFixture(t);
+    write('network.js', 'export function connect() { return fetch("data:,example"); } export const stable = 1;');
+    write('lib.js', consumer);
+    write('other.test.js', "import { connect } from './network.js'; void connect;");
+    git('add', '.');
+    git('commit', '-qm', 'audit network consumers');
+    selection.scope.auditedAt = git('rev-parse', 'HEAD');
+    save();
+    write('lib.js', `${consumer}\n// edited\n`);
+    const plan = json('--base', 'HEAD');
+    assert.equal(plan.mode, expected);
+    if (expected === 'selected') {
+      assert.deepEqual(plan.scope.outsideScope.find(({ path }) => path === 'network.js')?.checks, ['other.test.js']);
+    } else {
+      assert.ok(plan.fallback.some(({ code, path }) => code === 'scope-unverified-runtime' && path === 'network.js'));
+    }
+  });
+}
+
 for (const [label, invocation, selected] of [
   ['direct literal calls', "readValue('value'); readValue('other');", true],
   ['a computed argument', "readValue(String(1));", false],
@@ -1270,6 +1297,27 @@ for (const [label, invocation, selected] of [
     }
   });
 }
+
+test('a module-local read helper can be audited until it is exported', (t) => {
+  const { git, write, json, selection, save, reader } = scopedFixture(t);
+  const source = [
+    "import { readFileSync } from 'node:fs';",
+    "const read = (path) => JSON.parse(readFileSync(new URL(path, import.meta.url))), value = read('./assets/value.json');",
+    'void value;',
+  ].join('\n');
+  for (const exported of [false, true]) {
+    write(reader, source + (exported ? '\nexport { read };' : ''));
+    write('assets/value.json', '1');
+    git('add', '.');
+    git('commit', '-qm', 'audit a module-local read helper');
+    selection.scope.auditedAt = git('rev-parse', 'HEAD');
+    save();
+    write('assets/value.json', '2');
+    const plan = json('--base', 'HEAD');
+    assert.equal(plan.mode, exported ? 'full' : 'selected');
+    if (exported) assert.ok(plan.fallback.some(({ code }) => code === 'scope-unverified-runtime'));
+  }
+});
 
 for (const [source, request, kind] of [
   ['external', './data/link', 'symbolic'],

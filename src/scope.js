@@ -96,9 +96,12 @@ function literalHelperReads(call, ancestors) {
       component.type !== 'Identifier' || component.name !== arrow.params[0].name ||
       declarator?.type !== 'VariableDeclarator' || declarator.id.type !== 'Identifier' ||
       declaration?.type !== 'VariableDeclaration' || declaration.kind !== 'const' ||
-      block?.type !== 'BlockStatement') return [];
+      (block?.type !== 'BlockStatement' && block?.type !== 'Program')) return [];
 
   const name = declarator.id.name;
+  if (block.type === 'Program' && block.body.some((statement) =>
+    statement.type === 'ExportNamedDeclaration' && !statement.source &&
+    statement.specifiers.some(({ local }) => local.name === name))) return [];
   const references = new Set();
   const calls = new Map();
   full(block, (node) => {
@@ -174,14 +177,18 @@ function auditRuntime(ast, file, root, files, inspectLinks, changed) {
   const reads = [];
   const issues = [];
   const linkedReads = [];
-  const fail = (detail) => {
+  const deferred = [];
+  const fail = (detail, ancestors) => {
     const issue = { code: 'scope-unverified-runtime', path: file, detail };
-    issues.push(issue);
+    const binding = (detail === 'WebSocket' || detail === 'fetch') && ancestors &&
+      isolatedFunction(ast, ancestors);
+    if (binding) deferred.push({ issue, binding });
+    else issues.push(issue);
     return issue;
   };
   if (ast.sourceType !== 'module') {
     fail('CommonJS');
-    return { reads, issues, linkedReads };
+    return { reads, issues, linkedReads, deferred };
   }
   const readBindings = new Set();
   for (const node of ast.body) {
@@ -218,13 +225,13 @@ function auditRuntime(ast, file, root, files, inspectLinks, changed) {
     MetaProperty(node, _state, ancestors) {
       if (!moduleUrl(ancestors.at(-2))) fail('import.meta');
     },
-    MemberExpression(node) {
+    MemberExpression(node, _state, ancestors) {
       const property = node.computed ? literal(node.property) : node.property.name;
       if (runtimeNames.has(property) || (property === 'URL' &&
-          ['global', 'globalThis'].includes(node.object.name))) fail(property);
+          ['global', 'globalThis'].includes(node.object.name))) fail(property, ancestors);
     },
     Identifier(node, _state, ancestors) {
-      if (runtimeNames.has(node.name)) fail(node.name);
+      if (runtimeNames.has(node.name)) fail(node.name, ancestors);
       if (!readBindings.has(node.name)) return;
       const call = ancestors.at(-2);
       const directCall = call.type === 'CallExpression' && call.callee === node && !call.optional;
@@ -234,7 +241,7 @@ function auditRuntime(ast, file, root, files, inspectLinks, changed) {
       for (const relative of requests) verifyRead(relative, node.name);
     },
   });
-  return { reads, issues, linkedReads };
+  return { reads, issues, linkedReads, deferred };
 
   function verifyRead(relative, binding) {
     const target = readTarget(relative, root, file);
@@ -260,6 +267,83 @@ function auditRuntime(ast, file, root, files, inspectLinks, changed) {
   }
 }
 
+// Calling an exported function is the only way to execute its body or parameter
+// defaults when the module itself never references or re-exports its binding.
+function isolatedFunction(ast, ancestors) {
+  const declaration = ancestors[1];
+  const fn = ancestors[2];
+  if (declaration?.type !== 'ExportNamedDeclaration' || fn?.type !== 'FunctionDeclaration' ||
+      fn !== declaration.declaration || !fn.id) return;
+  const { name } = fn.id;
+  let referenced = false;
+  for (const statement of ast.body) {
+    if (statement === declaration) continue;
+    if (statement.type === 'ExportNamedDeclaration' && !statement.source &&
+        statement.specifiers.some(({ local }) => local.name === name)) return;
+    full(statement, (node) => {
+      if (node.type === 'Identifier' && node.name === name) referenced = true;
+    });
+    if (referenced) return;
+  }
+  return name;
+}
+
+function importBindings(ast, dependencies) {
+  const imports = new Map();
+  // An edge with unknown binding use, such as a namespace import, stays open.
+  const bindings = new Map();
+  for (const { module, moduleSystem, resolved } of dependencies) {
+    if (moduleSystem !== 'es6') {
+      bindings.set(resolved, null);
+      continue;
+    }
+    const list = imports.get(module) ?? [];
+    list.push(resolved);
+    imports.set(module, list);
+  }
+  function record(source, names) {
+    for (const path of imports.get(literal(source)) ?? []) {
+      if (!names || bindings.get(path) === null) bindings.set(path, null);
+      else bindings.set(path, new Set([...(bindings.get(path) ?? []), ...names]));
+    }
+  }
+  ancestor(ast, {
+    ImportDeclaration({ source, specifiers }) {
+      const names = specifiers.map(({ type, imported }) =>
+        type === 'ImportDefaultSpecifier' ? 'default' :
+          type === 'ImportSpecifier' ? (imported.name ?? imported.value) : null);
+      record(source, names.includes(null) ? null : names);
+    },
+    ImportExpression: ({ source }) => record(source, null),
+    ExportNamedDeclaration: ({ source }) => record(source, null),
+    ExportAllDeclaration: ({ source }) => record(source, null),
+  });
+  return bindings;
+}
+
+function activeRuntimeIssues(edges, roots, bindings, deferred) {
+  const incoming = new Map();
+  for (const [from, to] of edges) {
+    if (!incoming.has(to)) incoming.set(to, new Set());
+    incoming.get(to).add(from);
+  }
+  const result = [];
+  for (const { issue, binding } of deferred) {
+    // Narrow the first edge only. Every check that reaches a module with
+    // access to this export must still account for the operation.
+    const readers = new Set([...(incoming.get(issue.path) ?? [])].filter((from) => {
+      const names = bindings.get(from)?.get(issue.path);
+      return !names || names.has(binding);
+    }));
+    for (const reader of readers) {
+      for (const parent of incoming.get(reader) ?? []) readers.add(parent);
+    }
+    const checks = roots.filter(({ path }) => readers.has(path)).map(({ path }) => path).sort();
+    if (checks.length) result.push({ ...issue, checks });
+  }
+  return result;
+}
+
 export async function scopedImportGraph({ root, scope, changeSet, policy, inspectLinks = false }) {
   const { impacts, inventory, mappedChecks, version } = scope;
   const { files, changes, auditChanges } = changeSet;
@@ -283,11 +367,15 @@ export async function scopedImportGraph({ root, scope, changeSet, policy, inspec
     !isRepoPath(rule?.glob) || !Array.isArray(rule?.readers) || !rule.readers.every(scopePath))) {
     return { version, edges: [], issues: [{ code: 'scope-invalid-read-rules' }] };
   }
+  const scopedBindings = new Map();
+  const scopedDeferred = [];
   const graph = await nodeImportGraph({
     root, checks: mappedChecks, files,
-    sourceAudit(ast, file) {
+    sourceAudit(ast, file, dependencies) {
       const runtime = auditRuntime(ast, file, root, files, inspectLinks);
       issues.push(...runtime.issues);
+      scopedBindings.set(file, importBindings(ast, dependencies));
+      scopedDeferred.push(...runtime.deferred);
       for (const path of runtime.reads) {
         if (!readRules.some(({ glob, readers }) => readers.includes(file) && posix.matchesGlob(path, glob))) {
           issues.push({ code: 'scope-unverified-read', path, from: file });
@@ -295,7 +383,7 @@ export async function scopedImportGraph({ root, scope, changeSet, policy, inspec
       }
     },
   });
-  issues.push(...graph.issues);
+  issues.push(...graph.issues, ...activeRuntimeIssues(graph.edges, mappedChecks, scopedBindings, scopedDeferred));
   const potentialEdges = [];
   const potentialReads = [];
   const outsideScope = [];
@@ -307,15 +395,20 @@ export async function scopedImportGraph({ root, scope, changeSet, policy, inspec
       paths: touched,
       identities: new Set([...touched].map((path) => fileIdentity(resolve(root, path))).filter(Boolean)),
     };
+    const inventoryBindings = new Map();
+    const inventoryDeferred = [];
     const inventoryGraph = await nodeImportGraph({
       root, checks: inventory, files,
-      sourceAudit(ast, file) {
+      sourceAudit(ast, file, dependencies) {
         const runtime = auditRuntime(ast, file, root, files, inspectLinks, changed);
         potentialReads.push(...runtime.reads.filter((path) => touched.has(path)).map((path) => [file, path]));
         outsideScope.push(...runtime.issues);
+        inventoryBindings.set(file, importBindings(ast, dependencies));
+        inventoryDeferred.push(...runtime.deferred);
         issues.push(...runtime.linkedReads);
       },
     });
+    outsideScope.push(...activeRuntimeIssues(inventoryGraph.edges, inventory, inventoryBindings, inventoryDeferred));
     potentialEdges.push(...inventoryGraph.edges);
     const boundaries = new Set(['resolution-failure', 'opaque-external-dependency',
       'unverified-module-loader', 'computed-import']);

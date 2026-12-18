@@ -152,7 +152,7 @@ function auditSource(root, source, file, dependencies, issues, packageType, esmR
     return;
   }
   const ast = parseJavaScript(source, extension, packageType);
-  sourceAudit?.(ast, file);
+  sourceAudit?.(ast, file, dependencies);
   const commonJS = ast.sourceType === 'script';
   const specifiers = new Map(dependencies.map((dep) => [`${dep.moduleSystem} ${dep.module}`, dep]));
   const requireFromFile = createRequire(resolve(root, file));

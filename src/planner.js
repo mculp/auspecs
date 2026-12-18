@@ -245,7 +245,7 @@ export function createPlan({ changeSet, checks, providers, policy = {}, scope })
     auditedAt: scope.auditedAt,
     outsideScope: sortedReasons(validProviders.flatMap(({ outsideScope = [] }) => outsideScope).map((reason) => {
       const matches = reachChecks(reason.from ?? reason.path, potentialReverse, checksByPath);
-      return { ...reason, checks: [...new Set(matches.map(([check]) => check.path))].sort() };
+      return { ...reason, checks: reason.checks ?? [...new Set(matches.map(([check]) => check.path))].sort() };
     })),
   };
   return {
