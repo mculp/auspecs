@@ -140,6 +140,7 @@ async function main() {
   }
   const changeSet = readChanges();
   if (scopeIssue) changeSet.issues.push(scopeIssue);
+  if (ciMode && scope?.discovery.length) changeSet.issues.push({ code: 'scope-discovery-local-only' });
   const watched = changeSet.ciScope
     ? { changes: [...changeSet.changes, ...changeSet.ciScope.head], issues: changeSet.issues }
     : changeSet;

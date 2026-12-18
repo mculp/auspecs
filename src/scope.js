@@ -27,10 +27,14 @@ function hasKeys(object, keys) {
 export function readScope(scope, inventory) {
   const keys = ['version', 'auditedAt', 'paths'];
   if (scope && Object.hasOwn(scope, 'isolatedChecks')) keys.push('isolatedChecks');
+  if (scope && Object.hasOwn(scope, 'discover')) keys.push('discover');
+  const discover = scope && Object.hasOwn(scope, 'discover') ? scope.discover : [];
   if (!hasKeys(scope, keys) || scope.version !== 1 ||
       typeof scope.auditedAt !== 'string' || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(scope.auditedAt) ||
-      !Array.isArray(scope.paths) || !scope.paths.length) {
-    throw new Error('Expected scope version 1, a full audit commit ID, and a nonempty paths array.');
+      !Array.isArray(scope.paths) || !Array.isArray(discover) ||
+      !discover.every((glob) => typeof glob === 'string' && scopePath(glob.replace(/[?*]/g, 'x')) &&
+        !/[()]/.test(glob)) || Boolean(scope.paths.length) === Boolean(discover.length)) {
+    throw new Error('Expected scope version 1, a full audit commit ID, and either mapped paths or discovery globs.');
   }
   const checksByPath = new Map(inventory.map((check) => [check?.path, check]));
   if (checksByPath.size !== inventory.length ||
@@ -57,10 +61,11 @@ export function readScope(scope, inventory) {
   }
   const mappedChecks = [...new Set([...impacts.values()].flat())].sort()
     .map((path) => checksByPath.get(path)).filter(({ always }) => !always);
-  if (!mappedChecks.length) throw new Error('The scope needs at least one scoped check.');
+  if (!discover.length && !mappedChecks.length) throw new Error('The scope needs at least one scoped check.');
   const entries = [...impacts.keys()].sort().map((path) => [path, impacts.get(path)]);
-  const version = `scope@1:${fingerprint([scope.auditedAt, entries])}`;
-  return { auditedAt: scope.auditedAt, impacts, inventory, mappedChecks, version, isolatedChecks };
+  const discovery = [...new Set(discover)].sort();
+  const version = `scope@1:${fingerprint([scope.auditedAt, discovery.length ? discovery : entries])}`;
+  return { auditedAt: scope.auditedAt, impacts, inventory, mappedChecks, version, isolatedChecks, discovery };
 }
 
 function literal(node) {
@@ -412,12 +417,21 @@ function activeRuntimeIssues(edges, roots, bindings, deferred) {
 }
 
 export async function scopedImportGraph({ root, scope, changeSet, policy, inspectLinks = false }) {
-  const { impacts, inventory, mappedChecks, version } = scope;
+  const { impacts, inventory, mappedChecks, version, discovery = [] } = scope;
   const { files, changes, auditChanges } = changeSet;
   const issues = [];
   const touched = new Set(changes.map(({ path }) => path));
-  for (const path of touched) {
-    if (!impacts.has(path)) issues.push({ code: 'scope-unknown-path', path });
+  if (discovery.length && !touched.size) issues.push({ code: 'scope-no-discovery-changes' });
+  for (const { path, status } of changes) {
+    if (discovery.length) {
+      if (!scopePath(path) || !discovery.some((glob) => posix.matchesGlob(path, glob))) {
+        issues.push({ code: 'scope-unknown-path', path });
+      } else if (status !== 'M' || lstatSync(resolve(root, path), { throwIfNoEntry: false })?.nlink !== 1) {
+        issues.push({ code: 'scope-unverified-discovery-path', path });
+      }
+    } else if (!impacts.has(path)) {
+      issues.push({ code: 'scope-unknown-path', path });
+    }
   }
   for (const { path, from, special, status } of auditChanges) {
     if (special || from || !['A', 'M', '?'].includes(status) || !touched.has(path)) {
@@ -433,6 +447,13 @@ export async function scopedImportGraph({ root, scope, changeSet, policy, inspec
   if (!Array.isArray(readRules) || readRules.some((rule) =>
     !isRepoPath(rule?.glob) || !Array.isArray(rule?.readers) || !rule.readers.every(scopePath))) {
     return { version, edges: [], issues: [{ code: 'scope-invalid-read-rules' }] };
+  }
+  if (discovery.length) {
+    if (inspectLinks) return { version, edges: [], issues: [{ code: 'scope-discovery-local-only' }] };
+    const audit = await auditInventory({ root, inventory, files, touched, inspectLinks });
+    return { version: `${version}/${audit.graph.version}`, edges: audit.graph.edges,
+      issues: audit.issues, potentialEdges: audit.graph.edges, potentialReads: audit.potentialReads,
+      outsideScope: audit.outsideScope };
   }
   const scopedBindings = new Map();
   const scopedDeferred = [];
@@ -459,44 +480,48 @@ export async function scopedImportGraph({ root, scope, changeSet, policy, inspec
     },
   });
   issues.push(...graph.issues, ...activeRuntimeIssues(graph.edges, mappedChecks, scopedBindings, scopedDeferred));
-  const potentialEdges = [];
+  if (!touched.size || issues.length) return { version: `${version}/${graph.version}`, edges: graph.edges, issues };
+  // The full inventory can disprove a mapped audit by revealing another reader.
+  const audit = await auditInventory({ root, inventory, files, touched, inspectLinks, syntaxCache });
+  return { version: `${version}/${graph.version}`, edges: graph.edges, issues: audit.issues,
+    potentialEdges: audit.graph.edges, potentialReads: audit.potentialReads, outsideScope: audit.outsideScope };
+}
+
+async function auditInventory({ root, inventory, files, touched, inspectLinks, syntaxCache }) {
+  // CI checks every link. A local plan checks literal reads for aliases of
+  // the changed files, including hard links.
+  const changed = inspectLinks ? undefined : {
+    paths: touched,
+    identities: new Set([...touched].map((path) => fileIdentity(resolve(root, path))).filter(Boolean)),
+  };
+  const bindings = new Map();
+  const deferred = [];
   const potentialReads = [];
   const outsideScope = [];
-  if (touched.size && !issues.length) {
-    // The full inventory can disprove an audit by revealing an extra reader.
-    // Only the scoped graph and the declared reads can prove an impact.
-    // CI checks every link in the checkout. Local plans need the changed files.
-    const changed = inspectLinks ? undefined : {
-      paths: touched,
-      identities: new Set([...touched].map((path) => fileIdentity(resolve(root, path))).filter(Boolean)),
-    };
-    const inventoryBindings = new Map();
-    const inventoryDeferred = [];
-    const inventoryGraph = await nodeImportGraph({
-      root, checks: inventory, files, syntaxCache,
-      extendAudit(ast, file, dependencies) {
-        const runtime = auditRuntime(ast, file, dependencies, root, files, inspectLinks, changed);
-        return {
-          visitors: runtime.visitors,
-          finish() {
-            potentialReads.push(...runtime.reads.filter((path) => touched.has(path)).map((path) => [file, path]));
-            outsideScope.push(...runtime.issues);
-            inventoryBindings.set(file, runtime.bindings);
-            inventoryDeferred.push(...runtime.deferred);
-            issues.push(...runtime.linkedReads);
-          },
-        };
-      },
-    });
-    outsideScope.push(...activeRuntimeIssues(inventoryGraph.edges, inventory, inventoryBindings, inventoryDeferred));
-    potentialEdges.push(...inventoryGraph.edges);
-    const boundaries = new Set(['resolution-failure', 'opaque-external-dependency',
-      'unverified-module-loader', 'computed-import']);
-    for (const issue of inventoryGraph.issues) {
-      (boundaries.has(issue.code) ? outsideScope : issues).push(issue);
-    }
+  const issues = [];
+  const graph = await nodeImportGraph({
+    root, checks: inventory, files, syntaxCache,
+    extendAudit(ast, file, dependencies) {
+      const runtime = auditRuntime(ast, file, dependencies, root, files, inspectLinks, changed);
+      return {
+        visitors: runtime.visitors,
+        finish() {
+          potentialReads.push(...runtime.reads.filter((path) => touched.has(path)).map((path) => [file, path]));
+          outsideScope.push(...runtime.issues);
+          bindings.set(file, runtime.bindings);
+          deferred.push(...runtime.deferred);
+          issues.push(...runtime.linkedReads);
+        },
+      };
+    },
+  });
+  outsideScope.push(...activeRuntimeIssues(graph.edges, inventory, bindings, deferred));
+  const boundaries = new Set(['resolution-failure', 'opaque-external-dependency',
+    'unverified-module-loader', 'computed-import']);
+  for (const issue of graph.issues) {
+    (boundaries.has(issue.code) ? outsideScope : issues).push(issue);
   }
-  return { version: `${version}/${graph.version}`, edges: graph.edges, issues, potentialEdges, potentialReads, outsideScope };
+  return { graph, issues, potentialReads, outsideScope };
 }
 
 export async function ciScopedImportGraph({ root, scope, changeSet, checks, policy }) {

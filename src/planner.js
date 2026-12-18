@@ -188,6 +188,29 @@ export function createPlan({ changeSet, checks, providers, policy = {}, scope, i
     if (check.always && !isolatedEvidence.has(check.path)) selected.set(check.id, [{ code: 'always-run' }]);
   }
 
+  const outsideScope = scope && sortedReasons(validProviders.flatMap(({ outsideScope = [] }) => outsideScope).map((reason) => {
+    const matches = reachChecks(reason.from ?? reason.path, potentialReverse, checksByPath);
+    return { ...reason, checks: reason.checks ?? [...new Set(matches.map(([check]) => check.path))].sort() };
+  }));
+  const discovery = Boolean(scope?.discovery?.length);
+  if (discovery) {
+    const retained = new Set();
+    for (const issue of outsideScope) {
+      if (!issue.checks.length || !issue.checks.every((path) => checksByPath.has(path))) {
+        fallback.push({ ...issue, code: 'scope-unattributed-dependency' });
+        continue;
+      }
+      for (const path of issue.checks) {
+        if (retained.has(path) || isolatedEvidence.has(path)) continue;
+        retained.add(path);
+        for (const check of checksByPath.get(path)) {
+          addReason(check.id, { code: 'unverified-dependency', from: issue.from ?? issue.path,
+            detail: issue.detail ?? issue.code });
+        }
+      }
+    }
+  }
+
   if (!fallback.length) {
     for (const path of [...new Set(changes.map((change) => change.path))].sort()) {
       const reached = new Set();
@@ -208,7 +231,14 @@ export function createPlan({ changeSet, checks, providers, policy = {}, scope, i
           }
         }
       }
-      if (potentialReverse) {
+      if (discovery) {
+        for (const reader of readCandidates.get(path) ?? []) {
+          for (const [check, via] of reachChecks(reader, reverse, checksByPath)) {
+            addReason(check.id, { code: 'literal-read', path, via: [...via, path] });
+            reached.add(check.path);
+          }
+        }
+      } else if (potentialReverse) {
         const declared = new Set(scope.impacts.get(path));
         for (const checkPath of declared) {
           if (isolatedEvidence.has(checkPath)) {
@@ -255,10 +285,7 @@ export function createPlan({ changeSet, checks, providers, policy = {}, scope, i
       isolatedOmissions: sortedReasons(inventory.filter(({ id, path }) =>
         !selected.has(id) && isolatedEvidence.has(path)).map(({ path }) => isolatedEvidence.get(path))),
     }),
-    outsideScope: sortedReasons(validProviders.flatMap(({ outsideScope = [] }) => outsideScope).map((reason) => {
-      const matches = reachChecks(reason.from ?? reason.path, potentialReverse, checksByPath);
-      return { ...reason, checks: reason.checks ?? [...new Set(matches.map(([check]) => check.path))].sort() };
-    })),
+    outsideScope,
   };
   return {
     version: 1,

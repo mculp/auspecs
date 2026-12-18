@@ -19,3 +19,9 @@ The full inventory graph can reject a scope when an import or a provable literal
 After auditing the runner and inputs, add the in-repo config at a path absent from the audit commit. Its introduction must have the audit commit as its only parent, with no later config-path changes. Intervening edits, reversions, and merges that change the config path force full. A fresh audit can introduce a config at a fresh path. Changes to the config in the requested diff always force full. Drift outside the requested, covered paths, including Git-normalized byte drift, also forces full. Scoped worktree plans fingerprint the actual bytes of requested files, including staged edits.
 
 Scoped worktree and pinned plans require `core.checkStat=default`, enabled `core.trustctime` and `core.fileMode`, and tracked symlinks checked out as links. Use the complete suite on checkouts that cannot track executable modes. Shared HTML, boot files, package policy, and unknown paths remain full-suite inputs.
+
+## Discover impacts for local edits
+
+For a reviewed set of local paths, use `scope.discover` with a nonempty array of repository-relative globs and set `scope.paths` to `[]`. For example, `"discover": ["src/example-view.js", "src/example-view.test.js"]` covers edits to two existing files. Pin `auditedAt` and verify the complete test inventory as above. Use narrow globs for leaves and keep shared boundaries in `policy.fullSuiteOn`. Add explicit read rules for effects the graph cannot connect, such as a changelog scanner.
+
+Auspecs walks the full test inventory and selects reverse imports, verified literal reads, and declared readers. It keeps every check that reaches an unverified dependency unless a valid isolated receipt covers it. An unattributed dependency, an unmapped change, a new file, or a path outside the reviewed globs forces the full suite. CI event plans with discovery also use the full suite.

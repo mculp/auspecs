@@ -836,6 +836,56 @@ test('audited scope selects verified imports and reads alongside the smoke check
   assert.ok(json('--at', 'HEAD').fallback.some(({ code, path }) => code === 'computed-import' && path === 'other.test.js'));
 });
 
+test('local discovery includes imports, literal readers, and opaque roots', (t) => {
+  const { git, write, json, selection, save, reader } = scopedFixture(t);
+  write('unrelated.test.js', 'export {};');
+  git('add', 'unrelated.test.js');
+  git('commit', '-qm', 'add an independent test');
+  selection.checks.push({ id: 'unrelated', path: 'unrelated.test.js' });
+  selection.policy.readRules = [];
+  selection.scope.auditedAt = git('rev-parse', 'HEAD');
+  selection.scope.paths = [];
+  selection.scope.discover = ['lib.js', 'assets/*.json'];
+  save();
+  write('lib.js', 'export const x = 2;');
+  write('assets/value.json', '2');
+  const plan = json('--base', selection.scope.auditedAt);
+  assert.equal(plan.mode, 'selected', JSON.stringify(plan.fallback));
+  const reasons = Object.fromEntries(plan.selectedChecks.map(({ path, reasons }) => [path, reasons.map(({ code }) => code)]));
+  assert.deepEqual(reasons['app.test.js'], ['import']);
+  assert.deepEqual(reasons[reader], ['literal-read']);
+  assert.ok(reasons['other.test.js'].includes('unverified-dependency'));
+  assert.ok(reasons['legacy.test.cjs'].includes('unverified-dependency'));
+  assert.ok(reasons['smoke.test.js'].includes('always-run'));
+  assert.equal(reasons['unrelated.test.js'], undefined);
+  assert.deepEqual(json('--base', selection.scope.auditedAt), plan);
+});
+
+test('local discovery falls back on a new file, shared trigger, and an unreviewed path', (t) => {
+  const { write, json, selection, save } = scopedFixture(t);
+  selection.scope.paths = [];
+  selection.scope.discover = ['*.js', 'assets/*.json'];
+  selection.policy.fullSuiteOn = ['lib.js'];
+  save();
+  write('assets/new.json', '2');
+  write('settings.txt', 'outside the review');
+  write('lib.js', 'export const x = 2;');
+  const plan = json();
+  assert.equal(plan.mode, 'full');
+  assert.ok(plan.fallback.some(({ code, path }) => code === 'scope-unverified-discovery-path' && path === 'assets/new.json'));
+  assert.ok(plan.fallback.some(({ code, path }) => code === 'scope-unknown-path' && path === 'settings.txt'));
+  assert.ok(plan.fallback.some(({ code, path }) => code === 'policy-full-suite' && path === 'lib.js'));
+});
+
+test('CI event plans keep discovery on the full-suite path', (t) => {
+  const repo = ciFixture(t);
+  const config = JSON.parse(readFileSync(repo.config, 'utf8'));
+  config.scope = { version: 1, auditedAt: repo.before, paths: [], discover: ['lib.js'] };
+  writeFileSync(repo.config, JSON.stringify(config));
+  repo.save();
+  assertCIFallback(repo.plan(), 'scope-discovery-local-only');
+});
+
 for (const [label, change, reason] of [
   ['unknown input', ({ write }) => write('settings.txt', 'unknown'), 'scope-unknown-path'],
   ['invalid scope version', ({ selection, save }) => { selection.scope.version++; save(); }, 'scope-invalid'],
