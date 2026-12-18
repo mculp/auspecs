@@ -527,7 +527,8 @@ for (const [label, alias, request, later, code, namespace] of [
   ['fragment', 'asset-link.js', '"./asset-link.js#raw"', true, 'scope-unverified-read'],
   ['encoded ignored link', 'ignored.txt', '"./ignored%2Etxt"', false, 'scope-unverified-read'],
   ['computed URL', 'asset-link.js', 'target', false, 'scope-unverified-runtime'],
-  ['opaque fs import', 'asset-link.js', '"./asset-link.js"', false, 'scope-unverified-runtime', true],
+  ['literal URL with a filesystem namespace', 'asset-link.js', '"./asset-link.js"', false, 'scope-unverified-read', true],
+  ['computed URL with a filesystem namespace', 'asset-link.js', 'target', true, 'scope-unverified-runtime', true],
 ]) {
   test(`CI includes the seeded failing linked reader with ${label}`, (t) => {
     const reader = 'linked-reader.test.js';
