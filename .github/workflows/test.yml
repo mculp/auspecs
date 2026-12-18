@@ -26,6 +26,6 @@ jobs:
           cache: npm
       - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
         with:
-          ruby-version: '3.4.2'
+          ruby-version: '3.4'
       - run: npm ci --no-audit --no-fund
       - run: npm test
