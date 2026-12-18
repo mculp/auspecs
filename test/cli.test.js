@@ -1298,6 +1298,42 @@ for (const [label, invocation, selected] of [
   });
 }
 
+for (const [label, extra, imported, expected] of [
+  ['only reachable via named exports', '', 'stable', 'selected'],
+  ['reachable via the second export', '', 'connectAgain', 'full'],
+  ['reachable during module initialization', 'void connectPrivate();', 'stable', 'full'],
+  ['exposed through an alias', 'export const alias = request;', 'stable', 'full'],
+  ['directly re-exported', 'export { request as alias };', 'stable', 'full'],
+  ['used by a recursive helper chain', 'function loop() { return connectPrivate(); }', 'stable', 'full'],
+]) {
+  test(`scoped network audit keeps a private helper ${label}`, (t) => {
+    const { git, write, json, selection, save } = scopedFixture(t);
+    write('network.js', [
+      'function request(send = () => fetch("data:,example")) { return send(); }',
+      `function connectPrivate() { return request()${extra.includes('function loop') ? ' || loop()' : ''}; }`,
+      'export function connect() { return request(); }',
+      'export function connectAgain() { return () => connectPrivate(); }',
+      'export const stable = 1;',
+      extra,
+    ].join('\n'));
+    const source = `import { ${imported} as x } from './network.js'; export { x };`;
+    write('lib.js', source);
+    write('other.test.js', "import { connect } from './network.js'; void connect;");
+    git('add', '.');
+    git('commit', '-qm', 'audit private network helper');
+    selection.scope.auditedAt = git('rev-parse', 'HEAD');
+    save();
+    write('lib.js', `${source}\n// edited\n`);
+    const plan = json('--base', 'HEAD');
+    assert.equal(plan.mode, expected);
+    if (expected === 'selected') {
+      assert.deepEqual(plan.scope.outsideScope.find(({ path }) => path === 'network.js')?.checks, ['other.test.js']);
+    } else {
+      assert.ok(plan.fallback.some(({ code, path }) => code === 'scope-unverified-runtime' && path === 'network.js'));
+    }
+  });
+}
+
 test('a module-local read helper can be audited until it is exported', (t) => {
   const { git, write, json, selection, save, reader } = scopedFixture(t);
   const source = [

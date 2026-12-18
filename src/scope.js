@@ -1,4 +1,4 @@
-import { ancestor, full } from 'acorn-walk';
+import { ancestor, full, fullAncestor } from 'acorn-walk';
 import { lstatSync, statSync } from 'node:fs';
 import { isBuiltin } from 'node:module';
 import { join, posix, resolve } from 'node:path';
@@ -178,11 +178,16 @@ function auditRuntime(ast, file, root, files, inspectLinks, changed) {
   const issues = [];
   const linkedReads = [];
   const deferred = [];
+  const exportsByStatement = new Map();
   const fail = (detail, ancestors) => {
     const issue = { code: 'scope-unverified-runtime', path: file, detail };
-    const binding = (detail === 'WebSocket' || detail === 'fetch') && ancestors &&
-      isolatedFunction(ast, ancestors);
-    if (binding) deferred.push({ issue, binding });
+    let bindings;
+    if ((detail === 'WebSocket' || detail === 'fetch') && ancestors) {
+      const statement = ancestors[1];
+      if (!exportsByStatement.has(statement)) exportsByStatement.set(statement, runtimeExports(ast, ancestors));
+      bindings = exportsByStatement.get(statement);
+    }
+    if (bindings) deferred.push({ issue, bindings });
     else issues.push(issue);
     return issue;
   };
@@ -288,6 +293,44 @@ function isolatedFunction(ast, ancestors) {
   return name;
 }
 
+function runtimeExports(ast, ancestors) {
+  const exported = isolatedFunction(ast, ancestors);
+  if (exported) return [exported];
+  const bindings = new Set();
+  const active = new Set();
+  const verified = new Set();
+  if (verifyHelper(ancestors[1]) && bindings.size) return [...bindings];
+
+  function verifyHelper(helper) {
+    if (helper?.type !== 'FunctionDeclaration' || !helper.id || active.has(helper)) return false;
+    if (verified.has(helper)) return true;
+    const { name } = helper.id;
+    if (ast.body.some((statement) => statement.type === 'ExportNamedDeclaration' && !statement.source &&
+        statement.specifiers.some(({ local }) => local.name === name))) return false;
+
+    // Passing a helper around or calling it at module scope leaves it open.
+    // Each private caller must itself be bounded by identifiable exports.
+    const callers = new Set();
+    let open = false;
+    fullAncestor(ast, (node, _state, uses) => {
+      if (open || node.type !== 'Identifier' || node.name !== name || uses[1] === helper) return;
+      const call = uses.at(-2);
+      if (call.type !== 'CallExpression' || call.callee !== node) {
+        open = true;
+        return;
+      }
+      const owner = isolatedFunction(ast, uses);
+      if (owner) bindings.add(owner);
+      else callers.add(uses[1]);
+    });
+    active.add(helper);
+    const closed = !open && [...callers].every(verifyHelper);
+    active.delete(helper);
+    if (closed) verified.add(helper);
+    return closed;
+  }
+}
+
 function importBindings(ast, dependencies) {
   const imports = new Map();
   // An edge with unknown binding use, such as a namespace import, stays open.
@@ -328,12 +371,12 @@ function activeRuntimeIssues(edges, roots, bindings, deferred) {
     incoming.get(to).add(from);
   }
   const result = [];
-  for (const { issue, binding } of deferred) {
+  for (const { issue, bindings: runtimeBindings } of deferred) {
     // Narrow the first edge only. Every check that reaches a module with
     // access to this export must still account for the operation.
     const readers = new Set([...(incoming.get(issue.path) ?? [])].filter((from) => {
       const names = bindings.get(from)?.get(issue.path);
-      return !names || names.has(binding);
+      return !names || runtimeBindings.some((name) => names.has(name));
     }));
     for (const reader of readers) {
       for (const parent of incoming.get(reader) ?? []) readers.add(parent);
