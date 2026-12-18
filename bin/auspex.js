@@ -5,17 +5,19 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { readCIEvidence } from '../src/ci-event.js';
 import { readChangeSet, repositoryRoot } from '../src/git.js';
+import { recordIsolatedCheck, verifyIsolatedChecks } from '../src/isolated-checks.js';
 import { nodeImportGraph } from '../src/node-graph.js';
 import { createPlan } from '../src/planner.js';
 import { relativeGitPath } from '../src/repo-path.js';
 import { ciScopedImportGraph, readScope, scopedImportGraph } from '../src/scope.js';
 
 const usage = 'Usage: auspecs [--dry | --json] [--root DIR] [--config FILE] ' +
-  '[--base REF] [--at REF]\n       or: auspecs [--dry | --json] [--root DIR] [--config FILE] ' +
-  '--ci-event EVENT.json --ci-context CONTEXT.json';
+  '[--base REF] [--at REF] [--use-isolated-checks]\n       or: auspecs [--dry | --json] [--root DIR] [--config FILE] ' +
+  '--ci-event EVENT.json --ci-context CONTEXT.json' +
+  '\n       or: auspecs [--root DIR] --record-isolated-check TEST --inputs INPUTS.json';
 const implementation = [
   import.meta.url,
-  ...['ci-event.js', 'git.js', 'node-graph.js', 'planner.js', 'repo-path.js', 'scope.js']
+  ...['ci-event.js', 'git.js', 'isolated-checks.js', 'isolated-loopback.js', 'node-graph.js', 'planner.js', 'repo-path.js', 'scope.js']
     .map((file) => new URL(`../src/${file}`, import.meta.url)),
 ];
 
@@ -63,6 +65,7 @@ function dry(plan) {
   ];
   if (plan.scope) {
     lines.push(`Audited scope: ${plan.scope.auditedAt}`);
+    for (const reason of plan.scope.isolatedOmissions ?? []) lines.push(`Omitted: ${describe(reason)}`);
     for (const reason of plan.scope.outsideScope) lines.push(`Outside scope: ${describe(reason)}`);
   }
   for (const reason of plan.fallback) lines.push(`Fallback: ${describe(reason)}`);
@@ -82,6 +85,9 @@ async function main() {
       config: { type: 'string' },
       base: { type: 'string' },
       at: { type: 'string' },
+      'use-isolated-checks': { type: 'boolean' },
+      'record-isolated-check': { type: 'string' },
+      inputs: { type: 'string' },
       'ci-event': { type: 'string' },
       'ci-context': { type: 'string' },
     },
@@ -97,6 +103,17 @@ async function main() {
   }
 
   const root = repositoryRoot(values.root ?? process.cwd(), { offline: ciMode });
+  if (values['record-isolated-check'] !== undefined || values.inputs !== undefined) {
+    if (!values['record-isolated-check'] || !values.inputs ||
+        Object.keys(values).some((key) => !['root', 'record-isolated-check', 'inputs'].includes(key))) {
+      throw new Error('Recording accepts only --root, --record-isolated-check and --inputs.');
+    }
+    const changeSet = readChangeSet(root, { base: 'HEAD', at: 'HEAD', sameCommitCheckout: true });
+    const spec = JSON.parse(readFileSync(values.inputs, 'utf8'));
+    const proof = recordIsolatedCheck(root, changeSet, values['record-isolated-check'], spec);
+    console.log(JSON.stringify(proof, null, 2));
+    return;
+  }
   const configPath = resolve(root, values.config ?? 'auspex.json');
   const configTarget = realpathSync(configPath);
   const configBytes = readFileSync(configPath);
@@ -147,7 +164,9 @@ async function main() {
   if (!readFileSync(configPath).equals(configBytes)) {
     throw new Error('The check inventory or policy changed during planning. Retry.');
   }
-  const plan = createPlan({ changeSet, checks, policy, providers, scope });
+  const isolatedEvidence = !ciMode && values['use-isolated-checks'] && !changeSet.issues.length
+    ? verifyIsolatedChecks(root, changeSet, scope) : undefined;
+  const plan = createPlan({ changeSet, checks, policy, providers, scope, isolatedEvidence });
   console.log(values.json ? JSON.stringify(plan, null, 2) : dry(plan));
 }
 

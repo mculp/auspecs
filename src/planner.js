@@ -155,7 +155,7 @@ function isProviderResult(provider) {
   return true;
 }
 
-export function createPlan({ changeSet, checks, providers, policy = {}, scope }) {
+export function createPlan({ changeSet, checks, providers, policy = {}, scope, isolatedEvidence = new Map() }) {
   const { inventory, rules, fullSuiteOn } = normalizeConfig(checks, policy);
   const { changes, refs, issues, digest } = changeSet;
   const fallback = [...issues, ...changeReasons(changes, fullSuiteOn)];
@@ -185,7 +185,7 @@ export function createPlan({ changeSet, checks, providers, policy = {}, scope })
   for (const check of inventory) {
     if (!checksByPath.has(check.path)) checksByPath.set(check.path, []);
     checksByPath.get(check.path).push(check);
-    if (check.always) selected.set(check.id, [{ code: 'always-run' }]);
+    if (check.always && !isolatedEvidence.has(check.path)) selected.set(check.id, [{ code: 'always-run' }]);
   }
 
   if (!fallback.length) {
@@ -211,12 +211,20 @@ export function createPlan({ changeSet, checks, providers, policy = {}, scope })
       if (potentialReverse) {
         const declared = new Set(scope.impacts.get(path));
         for (const checkPath of declared) {
+          if (isolatedEvidence.has(checkPath)) {
+            for (const check of checksByPath.get(checkPath)) {
+              addReason(check.id, { code: 'isolated-check-impact', path, from: checkPath });
+            }
+          }
           if (!alwaysPaths.has(checkPath) && !reached.has(checkPath)) {
             fallback.push({ code: 'scope-unverified-impact', path, from: checkPath });
           }
         }
         for (const start of new Set([path, ...readRoots, ...(readCandidates.get(path) ?? [])])) {
           for (const [check, via] of reachChecks(start, potentialReverse, checksByPath)) {
+            if (isolatedEvidence.has(check.path)) {
+              addReason(check.id, { code: 'isolated-check-impact', path, via });
+            }
             if (!check.always && !declared.has(check.path)) {
               fallback.push({ code: 'scope-undeclared-impact', path, from: check.path,
                 via: start === path ? via : [...via, path] });
@@ -243,6 +251,10 @@ export function createPlan({ changeSet, checks, providers, policy = {}, scope })
   const scopedAudit = scope && {
     version: 1,
     auditedAt: scope.auditedAt,
+    ...(isolatedEvidence.size && !causes.length && {
+      isolatedOmissions: sortedReasons(inventory.filter(({ id, path }) =>
+        !selected.has(id) && isolatedEvidence.has(path)).map(({ path }) => isolatedEvidence.get(path))),
+    }),
     outsideScope: sortedReasons(validProviders.flatMap(({ outsideScope = [] }) => outsideScope).map((reason) => {
       const matches = reachChecks(reason.from ?? reason.path, potentialReverse, checksByPath);
       return { ...reason, checks: reason.checks ?? [...new Set(matches.map(([check]) => check.path))].sort() };

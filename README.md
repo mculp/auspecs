@@ -4,7 +4,7 @@ Auspecs is one planner that picks the tests a change can affect for local runs a
 
 Local runs and CI both pay for tests a change cannot affect. Auspecs aims to reduce that cost with deterministic plans, a reason for every selection, full-suite fallback on uncertainty, shadow mode before trust, and runner-agnostic adapters.
 
-The planner core and Node import provider are available for local plans. The [Chunky adapter contract](docs/adapters/chunky.md) supports audited local scopes.
+The planner core and Node import provider are available for local plans. The [Chunky adapter contract](docs/adapters/chunky.md) supports audited local scopes. [Isolated check receipts](docs/isolated-checks.md) support local comparisons for checks with reviewed inputs.
 
 ## Name and compatibility
 

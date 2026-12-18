@@ -25,7 +25,9 @@ function hasKeys(object, keys) {
 }
 
 export function readScope(scope, inventory) {
-  if (!hasKeys(scope, ['version', 'auditedAt', 'paths']) || scope.version !== 1 ||
+  const keys = ['version', 'auditedAt', 'paths'];
+  if (scope && Object.hasOwn(scope, 'isolatedChecks')) keys.push('isolatedChecks');
+  if (!hasKeys(scope, keys) || scope.version !== 1 ||
       typeof scope.auditedAt !== 'string' || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(scope.auditedAt) ||
       !Array.isArray(scope.paths) || !scope.paths.length) {
     throw new Error('Expected scope version 1, a full audit commit ID, and a nonempty paths array.');
@@ -35,6 +37,12 @@ export function readScope(scope, inventory) {
       ![...checksByPath.keys()].every((path) => scopePath(path) && /\.[cm]?js$/.test(path)) ||
       !inventory.some((check) => check.always === true)) {
     throw new Error('The scope needs unique test paths and an always-run check.');
+  }
+  const { isolatedChecks = [] } = scope;
+  if (!Array.isArray(isolatedChecks) || isolatedChecks.some((entry) =>
+    !entry || checksByPath.get(entry.check)?.always !== true) ||
+    new Set(isolatedChecks.map(({ check }) => check)).size !== isolatedChecks.length) {
+    throw new Error('Isolated receipts must each name a distinct always-run check.');
   }
   const impacts = new Map();
   for (const entry of scope.paths) {
@@ -52,7 +60,7 @@ export function readScope(scope, inventory) {
   if (!mappedChecks.length) throw new Error('The scope needs at least one scoped check.');
   const entries = [...impacts.keys()].sort().map((path) => [path, impacts.get(path)]);
   const version = `scope@1:${fingerprint([scope.auditedAt, entries])}`;
-  return { auditedAt: scope.auditedAt, impacts, inventory, mappedChecks, version };
+  return { auditedAt: scope.auditedAt, impacts, inventory, mappedChecks, version, isolatedChecks };
 }
 
 function literal(node) {
