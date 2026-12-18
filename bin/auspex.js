@@ -12,12 +12,12 @@ import { relativeGitPath } from '../src/repo-path.js';
 import { ciScopedImportGraph, readScope, scopedImportGraph } from '../src/scope.js';
 
 const usage = 'Usage: auspecs [--dry | --json] [--root DIR] [--config FILE] ' +
-  '[--base REF] [--at REF] [--use-isolated-checks]\n       or: auspecs [--dry | --json] [--root DIR] [--config FILE] ' +
+  '[--base REF] [--at REF] [--use-isolated-checks [--isolated-cache DIR]]\n       or: auspecs [--dry | --json] [--root DIR] [--config FILE] ' +
   '--ci-event EVENT.json --ci-context CONTEXT.json' +
-  '\n       or: auspecs [--root DIR] --record-isolated-check TEST --inputs INPUTS.json';
+  '\n       or: auspecs [--root DIR] --record-isolated-check TEST --inputs INPUTS.json [--isolated-cache DIR]';
 const implementation = [
   import.meta.url,
-  ...['ci-event.js', 'git.js', 'isolated-checks.js', 'isolated-loopback.js', 'node-graph.js', 'planner.js', 'repo-path.js', 'scope.js']
+  ...['ci-event.js', 'git.js', 'isolated-cache.js', 'isolated-checks.js', 'isolated-loopback.js', 'node-graph.js', 'planner.js', 'repo-path.js', 'scope.js']
     .map((file) => new URL(`../src/${file}`, import.meta.url)),
 ];
 
@@ -86,6 +86,7 @@ async function main() {
       base: { type: 'string' },
       at: { type: 'string' },
       'use-isolated-checks': { type: 'boolean' },
+      'isolated-cache': { type: 'string' },
       'record-isolated-check': { type: 'string' },
       inputs: { type: 'string' },
       'ci-event': { type: 'string' },
@@ -105,12 +106,12 @@ async function main() {
   const root = repositoryRoot(values.root ?? process.cwd(), { offline: ciMode });
   if (values['record-isolated-check'] !== undefined || values.inputs !== undefined) {
     if (!values['record-isolated-check'] || !values.inputs ||
-        Object.keys(values).some((key) => !['root', 'record-isolated-check', 'inputs'].includes(key))) {
-      throw new Error('Recording accepts only --root, --record-isolated-check and --inputs.');
+        Object.keys(values).some((key) => !['root', 'record-isolated-check', 'inputs', 'isolated-cache'].includes(key))) {
+      throw new Error('Recording accepts --record-isolated-check, --inputs, --root and --isolated-cache.');
     }
     const changeSet = readChangeSet(root, { base: 'HEAD', at: 'HEAD', sameCommitCheckout: true });
     const spec = JSON.parse(readFileSync(values.inputs, 'utf8'));
-    const proof = recordIsolatedCheck(root, changeSet, values['record-isolated-check'], spec);
+    const proof = recordIsolatedCheck(root, changeSet, values['record-isolated-check'], spec, values['isolated-cache']);
     console.log(JSON.stringify(proof, null, 2));
     return;
   }
@@ -165,7 +166,7 @@ async function main() {
     throw new Error('The check inventory or policy changed during planning. Retry.');
   }
   const isolatedEvidence = !ciMode && values['use-isolated-checks'] && !changeSet.issues.length
-    ? verifyIsolatedChecks(root, changeSet, scope) : undefined;
+    ? verifyIsolatedChecks(root, changeSet, scope, values['isolated-cache']) : undefined;
   const plan = createPlan({ changeSet, checks, policy, providers, scope, isolatedEvidence });
   console.log(values.json ? JSON.stringify(plan, null, 2) : dry(plan));
 }

@@ -28,3 +28,24 @@ pass can miss execution paths. Tests that depend on the surrounding checkout,
 optional packages, ambient services, or the user's environment need their
 ordinary run unless those dependencies have been accounted for. The isolated
 runner is for trusted code.
+
+## Share a receipt across worktrees
+
+Pick a private directory on the Mac that runs the checks, for example
+`$HOME/.cache/auspecs/isolated`. Run the recording command once with
+`--isolated-cache "$HOME/.cache/auspecs/isolated"`. The producer must start
+from a clean checkout with locked dependencies. Repeating the command with
+the same inputs reads the saved result.
+
+For worktree plans, put a reviewed recipe with `check`, `cache: true`,
+`inputs` and `packages` in `scope.isolatedChecks`. Continue to mark that
+check `always: true`. Pass `--use-isolated-checks --isolated-cache DIR` to
+the planner. The planner checks the actual bytes of the inputs and the
+installed packages before using the receipt. Each checkout still needs a
+valid scope audit for its comparison. A cache miss or unreadable cache
+keeps the check selected.
+
+Keep the cache local to the test account and warm it on each Mac where you
+use it. A changed runtime, test, listed file, lockfile, or package requires
+a new result. The cache is for local feedback. All existing full checks
+required for shipping continue to apply.

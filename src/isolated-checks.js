@@ -5,6 +5,7 @@ import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathS
 import { release, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readIsolatedResult, writeIsolatedResult } from './isolated-cache.js';
 
 const preload = fileURLToPath(new URL('./isolated-loopback.js', import.meta.url));
 const sandbox = '/usr/bin/sandbox-exec';
@@ -97,11 +98,28 @@ function snapshot(contents) {
   return Object.fromEntries([...contents].map(([path, bytes]) => [path, digest(bytes)]));
 }
 
-export function recordIsolatedCheck(root, changeSet, check, { inputs, packages }) {
+function proofKey({ check, runtime, inputs, packages, files }) {
+  return digest(JSON.stringify([version, check, runtime, inputs, packages, files]));
+}
+
+function describeInput(check, runtime, { inputs, packages }, contents) {
+  return { check, runtime, inputs: [...inputs].sort(), packages: [...packages].sort(),
+    files: snapshot(contents) };
+}
+
+export function recordIsolatedCheck(root, changeSet, check, recipe, cache) {
   const runtime = environment();
   if (changeSet.issues.length || changeSet.changes.length || !/\.[cm]?js$/.test(check) ||
-      !inputs?.includes(check)) throw new Error('Recording requires a clean checked-out revision and its test entry');
-  const contents = collect(root, changeSet.files, inputs, packages);
+      !recipe?.inputs?.includes(check)) {
+    throw new Error('Recording requires a clean checked-out revision and its test entry');
+  }
+  const contents = collect(root, changeSet.files, recipe.inputs, recipe.packages);
+  const input = describeInput(check, runtime, recipe, contents);
+  const key = proofKey(input);
+  const receipt = { version, auditedAt: changeSet.refs.head, ...input };
+  const existing = cache && readIsolatedResult(cache, key);
+  if (existing) return { ...receipt, tests: existing };
+
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'auspecs-isolated-')));
   try {
     const projection = join(directory, 'repo');
@@ -124,14 +142,14 @@ export function recordIsolatedCheck(root, changeSet, check, { inputs, packages }
         result.stderr?.includes('auspecs isolation:')) {
       throw new Error(`Isolated check did not pass completely\n${result.stdout ?? ''}${result.stderr ?? ''}`);
     }
-    return { version, auditedAt: changeSet.refs.head, check, runtime, inputs: [...inputs].sort(),
-      packages: [...packages].sort(), files: snapshot(contents), tests };
+    if (cache) writeIsolatedResult(cache, key, tests);
+    return { ...receipt, tests };
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
 }
 
-export function verifyIsolatedChecks(root, { changes, auditChanges, files }, scope) {
+export function verifyIsolatedChecks(root, { changes, auditChanges, files }, scope, cache) {
   const evidence = new Map();
   if (!scope?.isolatedChecks?.length) return evidence;
   let runtime;
@@ -142,20 +160,25 @@ export function verifyIsolatedChecks(root, { changes, auditChanges, files }, sco
   }
   const touched = new Set([...changes, ...auditChanges].flatMap(({ path, from }) =>
     from ? [path, from] : [path]));
-  for (const proof of scope.isolatedChecks) {
-    if (proof.version !== version || proof.auditedAt !== scope.auditedAt ||
-        proof.runtime !== runtime || !Number.isSafeInteger(proof.tests) || proof.tests < 1 ||
-        !Array.isArray(proof.inputs) || !proof.inputs.includes(proof.check) ||
-        proof.inputs.some((path) => touched.has(path))) continue;
+  for (const entry of scope.isolatedChecks) {
+    const { check, inputs, packages } = entry;
+    if (!Array.isArray(inputs) || !inputs.includes(check) || inputs.some((path) => touched.has(path))) continue;
+    if (entry.cache === true ? !cache : !validInlineReceipt(entry, scope.auditedAt, runtime)) continue;
     try {
-      const actual = snapshot(collect(root, files, proof.inputs, proof.packages));
-      if (JSON.stringify(actual) === JSON.stringify(proof.files)) {
-        evidence.set(proof.check, { code: 'isolated-inputs-unchanged', path: proof.check,
-          detail: digest(JSON.stringify(proof)) });
+      const actual = describeInput(check, runtime, entry, collect(root, files, inputs, packages));
+      const key = proofKey(actual);
+      if (entry.cache === true ? readIsolatedResult(cache, key) :
+          JSON.stringify(actual.files) === JSON.stringify(entry.files)) {
+        evidence.set(check, { code: 'isolated-inputs-unchanged', path: check, detail: key });
       }
     } catch {
       // A stale or incomplete receipt leaves the check on its always-run path.
     }
   }
   return evidence;
+}
+
+function validInlineReceipt(entry, auditedAt, runtime) {
+  return entry.version === version && entry.auditedAt === auditedAt && entry.runtime === runtime &&
+    Number.isSafeInteger(entry.tests) && entry.tests > 0;
 }
