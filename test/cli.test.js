@@ -1355,6 +1355,50 @@ test('a module-local read helper can be audited until it is exported', (t) => {
   }
 });
 
+for (const [label, binding, invocation, expected] of [
+  ['default import', 'fs', "fs.readFileSync(new URL('./assets/value.json', import.meta.url));", 'selected'],
+  ['namespace import', '* as fs', "fs.readFileSync(new URL('./assets/value.json', import.meta.url));", 'selected'],
+  ['extracted reader', 'fs', 'const reader = fs.readFileSync; void reader;', 'full'],
+  ['another filesystem operation', 'fs', "fs.readdirSync('.');", 'full'],
+  ['shadowed filesystem binding', 'fs', "function run(fs) { fs.readFileSync(new URL('./assets/value.json', import.meta.url)); }", 'full'],
+  ['re-exported object', '* as fs', 'export { fs };', 'full'],
+]) {
+  test(`audited scope handles a filesystem ${label}`, (t) => {
+    const { git, write, json, selection, save, reader } = scopedFixture(t);
+    write(reader, `import ${binding} from 'node:fs';\n${invocation}`);
+    git('add', '.');
+    git('commit', '-qm', 'audit filesystem object uses');
+    selection.scope.auditedAt = git('rev-parse', 'HEAD');
+    save();
+    write('assets/value.json', '2');
+    const plan = json('--base', 'HEAD');
+    assert.equal(plan.mode, expected);
+    if (expected === 'selected') {
+      assert.ok(plan.selectedChecks.some(({ id, reasons }) =>
+        id === 'reader' && reasons.some(({ code }) => code === 'read-rule')));
+    } else {
+      assert.ok(plan.fallback.some(({ code }) => code === 'scope-unverified-runtime'));
+    }
+  });
+}
+
+test('a filesystem namespace exposes readers omitted from the scope', (t) => {
+  const { git, write, json, selection, save } = scopedFixture(t);
+  write('other.test.js', [
+    "import * as fs from 'node:fs';",
+    "fs.readFileSync(new URL('./lib.js', import.meta.url));",
+  ].join('\n'));
+  git('add', '.');
+  git('commit', '-qm', 'audit filesystem namespace readers');
+  selection.scope.auditedAt = git('rev-parse', 'HEAD');
+  save();
+  write('lib.js', 'export const x = 2;');
+  const plan = json('--base', 'HEAD');
+  assert.equal(plan.mode, 'full');
+  assert.ok(plan.fallback.some(({ code, path, from }) =>
+    code === 'scope-undeclared-impact' && path === 'lib.js' && from === 'other.test.js'));
+});
+
 for (const [source, request, kind] of [
   ['external', './data/link', 'symbolic'],
   ['committed', './data/link', 'symbolic'],

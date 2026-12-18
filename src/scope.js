@@ -196,12 +196,15 @@ function auditRuntime(ast, file, root, files, inspectLinks, changed) {
     return { reads, issues, linkedReads, deferred };
   }
   const readBindings = new Set();
+  const filesystemBindings = new Set();
   for (const node of ast.body) {
     if (node.type !== 'ImportDeclaration' || !['fs', 'node:fs'].includes(literal(node.source))) continue;
     if (!node.specifiers.length) fail('fs');
     for (const specifier of node.specifiers) {
       if (specifier.type === 'ImportSpecifier' && specifier.imported.name === 'readFileSync') {
         readBindings.add(specifier.local.name);
+      } else if (['ImportDefaultSpecifier', 'ImportNamespaceSpecifier'].includes(specifier.type)) {
+        filesystemBindings.add(specifier.local.name);
       } else {
         fail('fs');
       }
@@ -221,11 +224,14 @@ function auditRuntime(ast, file, root, files, inspectLinks, changed) {
     ImportExpression: (node) => checkBuiltin(node),
     ExportNamedDeclaration(node) {
       checkBuiltin(node);
-      if (!node.source && node.specifiers.some(({ local }) => readBindings.has(local.name))) fail('fs export');
+      if (!node.source && node.specifiers.some(({ local }) =>
+        readBindings.has(local.name) || filesystemBindings.has(local.name))) fail('fs export');
     },
     ExportAllDeclaration: (node) => checkBuiltin(node),
     VariablePattern(node) {
-      if (node.name === 'URL' || readBindings.has(node.name)) fail(`shadowed ${node.name}`);
+      if (node.name === 'URL' || readBindings.has(node.name) || filesystemBindings.has(node.name)) {
+        fail(`shadowed ${node.name}`);
+      }
     },
     MetaProperty(node, _state, ancestors) {
       if (!moduleUrl(ancestors.at(-2))) fail('import.meta');
@@ -237,13 +243,22 @@ function auditRuntime(ast, file, root, files, inspectLinks, changed) {
     },
     Identifier(node, _state, ancestors) {
       if (runtimeNames.has(node.name)) fail(node.name, ancestors);
-      if (!readBindings.has(node.name)) return;
-      const call = ancestors.at(-2);
-      const directCall = call.type === 'CallExpression' && call.callee === node && !call.optional;
+      const filesystem = filesystemBindings.has(node.name);
+      if (!filesystem && !readBindings.has(node.name)) return;
+      const reader = filesystem ? ancestors.at(-2) : node;
+      if (filesystem && (reader.type !== 'MemberExpression' || reader.object !== node || reader.optional ||
+          reader.computed || reader.property.name !== 'readFileSync')) {
+        fail('fs');
+        return;
+      }
+      const call = ancestors.at(filesystem ? -3 : -2);
+      const directCall = call.type === 'CallExpression' && call.callee === reader && !call.optional;
       const relative = directCall ? readUrlArgument(call.arguments[0]) : null;
-      const requests = relative !== null ? [relative] : directCall ? literalHelperReads(call, ancestors) : [];
-      if (!requests.length) fail(node.name);
-      for (const relative of requests) verifyRead(relative, node.name);
+      const readerAncestors = filesystem ? ancestors.slice(0, -1) : ancestors;
+      const requests = relative !== null ? [relative] : directCall ? literalHelperReads(call, readerAncestors) : [];
+      const binding = filesystem ? 'readFileSync' : node.name;
+      if (!requests.length) fail(binding);
+      for (const relative of requests) verifyRead(relative, binding);
     },
   });
   return { reads, issues, linkedReads, deferred };
