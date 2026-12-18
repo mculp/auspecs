@@ -1218,6 +1218,59 @@ test('audited scope detects literal readers of a covered input across the invent
   }]);
 });
 
+test('a local helper can expose a reader omitted from the audit', (t) => {
+  const { git, write, json, selection, save } = scopedFixture(t);
+  write('other.test.js', [
+    "import { readFileSync } from 'node:fs';",
+    '{',
+    'const readValue = (path) => readFileSync(new URL(path, import.meta.url));',
+    "readValue('./lib.js');",
+    '}',
+  ].join('\n'));
+  git('add', '.');
+  git('commit', '-qm', 'audit an undeclared reader');
+  selection.scope.auditedAt = git('rev-parse', 'HEAD');
+  save();
+  write('lib.js', 'export const x = 2;');
+  const plan = json('--base', 'HEAD');
+  assert.equal(plan.mode, 'full');
+  assert.ok(plan.fallback.some(({ code, path, from }) =>
+    code === 'scope-undeclared-impact' && path === 'lib.js' && from === 'other.test.js'));
+});
+
+for (const [label, invocation, selected] of [
+  ['direct literal calls', "readValue('value'); readValue('other');", true],
+  ['a computed argument', "readValue(String(1));", false],
+  ['an escaped helper', "const alias = readValue; alias('value');", false],
+  ['a shadowed helper', "{ const readValue = () => {}; readValue('value'); }", false],
+]) {
+  test(`audited scope checks local read helpers with ${label}`, (t) => {
+    const { git, write, json, selection, save, reader } = scopedFixture(t);
+    write('assets/other.json', '2');
+    write(reader, [
+      "import { readFileSync } from 'node:fs';",
+      '{',
+      'const readValue = (name) => JSON.parse(readFileSync(new URL(`./assets/${name}.json`, import.meta.url)));',
+      invocation,
+      '}',
+    ].join('\n'));
+    git('add', '.');
+    git('commit', '-qm', 'audit a local read helper');
+    selection.scope.auditedAt = git('rev-parse', 'HEAD');
+    selection.policy.readRules.push({ glob: 'assets/other.json', readers: [reader] });
+    save();
+    write('assets/value.json', '2');
+    const plan = json('--base', 'HEAD');
+    assert.equal(plan.mode, selected ? 'selected' : 'full');
+    if (selected) {
+      assert.ok(plan.selectedChecks.some(({ id, reasons }) =>
+        id === 'reader' && reasons.some(({ code }) => code === 'read-rule')));
+    } else {
+      assert.ok(plan.fallback.some(({ code }) => code === 'scope-unverified-runtime'));
+    }
+  });
+}
+
 for (const [source, request, kind] of [
   ['external', './data/link', 'symbolic'],
   ['committed', './data/link', 'symbolic'],

@@ -1,4 +1,4 @@
-import { ancestor } from 'acorn-walk';
+import { ancestor, full } from 'acorn-walk';
 import { lstatSync, statSync } from 'node:fs';
 import { isBuiltin } from 'node:module';
 import { join, posix, resolve } from 'node:path';
@@ -70,6 +70,51 @@ function readUrlArgument(node) {
   if (node?.type !== 'NewExpression' || node.callee.type !== 'Identifier' || node.callee.name !== 'URL' ||
       node.arguments.length !== 2 || !moduleUrl(node.arguments[1])) return null;
   return literal(node.arguments[0]);
+}
+
+// A local const arrow can wrap a repository read. Prove every use is a
+// direct call with a literal path component before expanding the template.
+function literalHelperReads(call, ancestors) {
+  const url = call?.arguments[0];
+  if (url?.type !== 'NewExpression' || url.callee.type !== 'Identifier' ||
+      url.callee.name !== 'URL' || url.arguments.length !== 2 ||
+      !moduleUrl(url.arguments[1])) return [];
+  const path = url.arguments[0];
+  const template = path.type === 'TemplateLiteral' && path.expressions.length === 1;
+  const component = template ? path.expressions[0] : path;
+
+  let index = ancestors.length - 3;
+  const wrapper = ancestors[index];
+  if (wrapper.type === 'CallExpression' && !wrapper.optional && wrapper.arguments.length === 1 &&
+      wrapper.arguments[0] === call && wrapper.callee.type === 'MemberExpression' &&
+      !wrapper.callee.computed && !wrapper.callee.optional && wrapper.callee.object.name === 'JSON' &&
+      wrapper.callee.property.name === 'parse') index--;
+  const [block, declaration, declarator, arrow] = ancestors.slice(index - 3, index + 1);
+  if (arrow?.type !== 'ArrowFunctionExpression' || arrow.async ||
+      arrow.body !== ancestors[index + 1] || arrow.params.length !== 1 ||
+      arrow.params[0].type !== 'Identifier' ||
+      component.type !== 'Identifier' || component.name !== arrow.params[0].name ||
+      declarator?.type !== 'VariableDeclarator' || declarator.id.type !== 'Identifier' ||
+      declaration?.type !== 'VariableDeclaration' || declaration.kind !== 'const' ||
+      block?.type !== 'BlockStatement') return [];
+
+  const name = declarator.id.name;
+  const references = new Set();
+  const calls = new Map();
+  full(block, (node) => {
+    if (node.type === 'Identifier' && node.name === name && node !== declarator.id) {
+      references.add(node);
+    }
+    if (node.type === 'CallExpression' && !node.optional && node.callee.type === 'Identifier' &&
+        node.callee.name === name && node.arguments.length === 1) {
+      const value = literal(node.arguments[0]);
+      if (value !== null) calls.set(node.callee, value);
+    }
+  });
+  if (!references.size || [...references].some((reference) => !calls.has(reference))) return [];
+  const [before, after] = template ? path.quasis.map(({ value }) => value.cooked) : ['', ''];
+  if (before === null || after === null) return [];
+  return [...references].map((reference) => before + calls.get(reference) + after);
 }
 
 function urlPath(relative, root, file) {
@@ -182,32 +227,37 @@ function auditRuntime(ast, file, root, files, inspectLinks, changed) {
       if (runtimeNames.has(node.name)) fail(node.name);
       if (!readBindings.has(node.name)) return;
       const call = ancestors.at(-2);
-      const relative = call.type === 'CallExpression' && call.callee === node && !call.optional
-        ? readUrlArgument(call.arguments[0]) : null;
-      const target = readTarget(relative, root, file);
-      // Node accepts decorated file URLs our audit syntax rejects. Their
-      // decoded paths may disprove an audit, but cannot prove a read rule.
-      const hint = inspectLinks && relative !== null
-        ? target ?? urlPath(relative, root, file) : null;
-      const unresolved = hint && unresolvedReadPath(root, hint);
-      if (unresolved) {
-        linkedReads.push({ code: 'scope-unverified-read', path: hint, from: file });
-      }
-      if (changed && relative !== null && readsChangedAlias(root, file, relative, changed)) {
-        linkedReads.push({ code: 'scope-unverified-read', from: file,
-          path: urlPath(relative, root, file) ?? undefined });
-      }
-      if (!target) {
-        const issue = fail(node.name);
-        if (inspectLinks && relative !== null && !hint) linkedReads.push(issue);
-      } else if (unresolved || !verifiedFile(root, target, files)) {
-        issues.push({ code: 'scope-unverified-read', path: target, from: file });
-      } else {
-        reads.push(target);
-      }
+      const directCall = call.type === 'CallExpression' && call.callee === node && !call.optional;
+      const relative = directCall ? readUrlArgument(call.arguments[0]) : null;
+      const requests = relative !== null ? [relative] : directCall ? literalHelperReads(call, ancestors) : [];
+      if (!requests.length) fail(node.name);
+      for (const relative of requests) verifyRead(relative, node.name);
     },
   });
   return { reads, issues, linkedReads };
+
+  function verifyRead(relative, binding) {
+    const target = readTarget(relative, root, file);
+    // Node accepts decorated file URLs our audit syntax rejects. Their
+    // decoded paths may disprove an audit, but cannot prove a read rule.
+    const hint = inspectLinks ? target ?? urlPath(relative, root, file) : null;
+    const unresolved = hint && unresolvedReadPath(root, hint);
+    if (unresolved) {
+      linkedReads.push({ code: 'scope-unverified-read', path: hint, from: file });
+    }
+    if (changed && readsChangedAlias(root, file, relative, changed)) {
+      linkedReads.push({ code: 'scope-unverified-read', from: file,
+        path: urlPath(relative, root, file) ?? undefined });
+    }
+    if (!target) {
+      const issue = fail(binding);
+      if (inspectLinks && !hint) linkedReads.push(issue);
+    } else if (unresolved || !verifiedFile(root, target, files)) {
+      issues.push({ code: 'scope-unverified-read', path: target, from: file });
+    } else {
+      reads.push(target);
+    }
+  }
 }
 
 export async function scopedImportGraph({ root, scope, changeSet, policy, inspectLinks = false }) {
