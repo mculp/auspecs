@@ -255,7 +255,9 @@ export function createPlan({ changeSet, checks, providers, policy = {}, scope, i
             if (isolatedEvidence.has(check.path)) {
               addReason(check.id, { code: 'isolated-check-impact', path, via });
             }
-            if (!check.always && !declared.has(check.path)) {
+            if (check.always && declared.has(check.path)) {
+              reached.add(check.path);
+            } else if (!check.always && !declared.has(check.path)) {
               fallback.push({ code: 'scope-undeclared-impact', path, from: check.path,
                 via: start === path ? via : [...via, path] });
             }

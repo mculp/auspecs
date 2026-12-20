@@ -1274,6 +1274,37 @@ test('audited scope accepts an always-run dependent without requiring its opaque
   assert.deepEqual(plan.selectedChecks.find(({ id }) => id === 'smoke').reasons, [{ code: 'always-run' }]);
 });
 
+test('audited scope selects when a mapped file is covered only by verified always-run checks', (t) => {
+  const { git, write, json, selection, save } = scopedFixture(t);
+  write('only-always.js', 'export const a = 1;');
+  write('smoke.test.js', "import './only-always.js'; await import(['node', 'fs'].join(':'));");
+  git('add', 'only-always.js');
+  git('commit', '-qam', 'audit file covered only by always-run check');
+  selection.scope.auditedAt = git('rev-parse', 'HEAD');
+  selection.scope.paths.push({ path: 'only-always.js', checks: ['smoke.test.js'] });
+  save();
+  write('only-always.js', 'export const a = 2;');
+  const plan = json('--base', 'HEAD');
+  assert.equal(plan.mode, 'selected');
+  assert.deepEqual(plan.fallback, []);
+  assert.deepEqual(plan.selectedChecks.map(({ id }) => id), ['smoke']);
+  assert.deepEqual(plan.selectedChecks[0].reasons, [{ code: 'always-run' }]);
+});
+
+test('audited scope falls back with unmapped-change when a declared always-run link is unverified', (t) => {
+  const { git, write, json, selection, save } = scopedFixture(t);
+  write('only-always.js', 'export const a = 1;');
+  git('add', 'only-always.js');
+  git('commit', '-qm', 'audit file not imported by always-run check');
+  selection.scope.auditedAt = git('rev-parse', 'HEAD');
+  selection.scope.paths.push({ path: 'only-always.js', checks: ['smoke.test.js'] });
+  save();
+  write('only-always.js', 'export const a = 2;');
+  const plan = json('--base', 'HEAD');
+  assert.equal(plan.mode, 'full');
+  assert.deepEqual(plan.fallback, [{ code: 'unmapped-change', path: 'only-always.js' }]);
+});
+
 test('audited scope detects literal readers of a covered input across the inventory', (t) => {
   const { git, write, json, selection, save } = scopedFixture(t);
   write('reader.js', "import { readFileSync as read } from 'node:fs'; read(new URL('./lib.js', import.meta.url));");
