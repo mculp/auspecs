@@ -1402,6 +1402,109 @@ for (const [label, invocation, selected] of [
   });
 }
 
+for (const [label, body, expectedSelected] of [
+  ['direct read with reassigned import.meta.url',
+    "import.meta.url = new URL('./assets/x', import.meta.url).href;\nconst v = readFileSync(new URL('./value.json', import.meta.url), 'utf8');",
+    true],
+  ['helper literal read with reassigned import.meta.url',
+    "import.meta.url = new URL('./assets/x', import.meta.url).href;\nconst f = (n) => readFileSync(new URL(n, import.meta.url), 'utf8');\nconst v = f('./value.json');",
+    true],
+  ['helper literal read with for-of import.meta.url write',
+    "for (import.meta.url of [new URL('./assets/x', import.meta.url).href]) {}\nconst f = (n) => readFileSync(new URL(n, import.meta.url), 'utf8');\nconst v = f('./value.json');",
+    true],
+  ['helper literal read with for-in import.meta.url write',
+    "for (import.meta.url in { [new URL('./assets/x', import.meta.url).href]: 1 }) {}\nconst f = (n) => readFileSync(new URL(n, import.meta.url), 'utf8');\nconst v = f('./value.json');",
+    true],
+  ['helper literal read with destructured import.meta.url write',
+    "[import.meta.url] = [new URL('./assets/x', import.meta.url).href];\nconst f = (n) => readFileSync(new URL(n, import.meta.url), 'utf8');\nconst v = f('./value.json');",
+    true],
+  ['helper literal read with deleted import.meta.url',
+    "delete import.meta.url;\nconst f = (n) => readFileSync(new URL(n, import.meta.url), 'utf8');\nconst v = f('./value.json');",
+    true],
+  ['stable helper literal read of unchanged sibling',
+    "const f = (n) => readFileSync(new URL(n, import.meta.url), 'utf8');\nconst v = f('./value.json');",
+    false],
+]) {
+  test(`discovery scope handles ${label}`, (t) => {
+    const { root, git, write, json, selection, save } = scopedFixture(t);
+    const isDelete = label.includes('deleted');
+    write('value.json', '1');
+    write('assets/value.json', '1');
+    write('reader.test.js',
+      `import assert from 'node:assert/strict';\nimport { readFileSync } from 'node:fs';\n${body}\nassert.equal(v, '1');\n`);
+    git('add', 'value.json', 'assets/value.json', 'reader.test.js');
+    git('commit', '-qm', 'audit import.meta.url discovery case');
+    selection.checks = [
+      { id: 'reader', path: 'reader.test.js' },
+      { id: 'smoke', path: 'smoke.test.js', always: true },
+    ];
+    selection.policy = { readRules: [{ glob: 'assets/*.json', readers: ['smoke.test.js'] }] };
+    selection.scope = {
+      version: 1,
+      auditedAt: git('rev-parse', 'HEAD'),
+      paths: [],
+      discover: ['assets/*.json'],
+    };
+    save();
+    if (!isDelete) {
+      const before = runNodeTests(root, ['reader.test.js']);
+      assert.equal(before.status, 0, before.stdout);
+    }
+    write('assets/value.json', '2');
+    const stock = runNodeTests(root, ['reader.test.js']);
+    assert.equal(stock.status, expectedSelected ? 1 : 0, stock.stdout);
+    const plan = json('--base', 'HEAD');
+    assert.equal(plan.mode, 'selected');
+    const selected = plan.selectedChecks.some(({ id }) => id === 'reader');
+    assert.equal(selected, expectedSelected, JSON.stringify(plan));
+    if (expectedSelected) {
+      const reasons = plan.selectedChecks.find(({ id }) => id === 'reader').reasons;
+      assert.ok(reasons.some(({ code, detail }) =>
+        code === 'unverified-dependency' && detail === 'import.meta'), JSON.stringify(reasons));
+    }
+  });
+}
+
+for (const [label, body] of [
+  ['before literal read',
+    "assert.ok(import.meta.dirname);\nassert.equal(readFileSync(new URL('./assets/value.json', import.meta.url), 'utf8'), '1');"],
+  ['after literal read',
+    "assert.equal(readFileSync(new URL('./assets/value.json', import.meta.url), 'utf8'), '1');\nassert.ok(import.meta.dirname);"],
+]) {
+  test(`mapped scope keeps literal read evidence when import.meta.dirname appears ${label}`, (t) => {
+    const { root, git, write, json, selection, save } = scopedFixture(t);
+    const declaredRead = "readFileSync(new URL('./assets/value.json', import.meta.url), 'utf8')";
+    write('declared.test.js', `import assert from 'node:assert/strict';\nimport { readFileSync } from 'node:fs';\nassert.ok(${declaredRead});\n`);
+    write('undeclared.test.js', `import assert from 'node:assert/strict';\nimport { readFileSync } from 'node:fs';\n${body}\n`);
+    git('add', 'declared.test.js', 'undeclared.test.js');
+    git('commit', '-qm', 'audit undeclared dirname reader');
+    selection.checks = [
+      { id: 'undeclared', path: 'undeclared.test.js' },
+      { id: 'declared', path: 'declared.test.js' },
+      { id: 'smoke', path: 'smoke.test.js', always: true },
+    ];
+    selection.policy = { readRules: [{ glob: 'assets/*.json', readers: ['declared.test.js'] }] };
+    selection.scope = {
+      version: 1,
+      auditedAt: git('rev-parse', 'HEAD'),
+      paths: [{ path: 'assets/value.json', checks: ['declared.test.js'] }],
+    };
+    save();
+    assert.equal(runNodeTests(root, ['undeclared.test.js']).status, 0);
+    write('assets/value.json', '2');
+    const plan = json('--base', 'HEAD');
+    assert.equal(plan.mode, 'full', JSON.stringify(plan));
+    assert.ok(plan.fallback.some(({ code, path, from }) =>
+      code === 'scope-undeclared-impact' && path === 'assets/value.json' && from === 'undeclared.test.js'),
+    JSON.stringify(plan.fallback));
+    const stock = runNodeTests(root, ['undeclared.test.js', 'declared.test.js', 'smoke.test.js']);
+    const subset = runNodeTests(root, plan.selectedChecks.map(({ path }) => path));
+    assert.equal(stock.status, 1, stock.stdout);
+    assert.equal(subset.status, 1, subset.stdout);
+    assert.match(subset.stdout, /^not ok \d+ - undeclared\.test\.js$/m);
+  });
+}
+
 for (const [label, extra, imported, expected] of [
   ['only reachable via named exports', '', 'stable', 'selected'],
   ['reachable via the second export', '', 'connectAgain', 'full'],

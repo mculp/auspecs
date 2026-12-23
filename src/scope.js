@@ -79,6 +79,26 @@ function moduleUrl(node) {
     node.property.name === 'url' && node.object.type === 'MetaProperty' && node.object.meta.name === 'import';
 }
 
+function isWriteTarget(node, ancestors) {
+  for (let index = ancestors.length - 2; index >= 0; index--) {
+    const parent = ancestors[index];
+    if ((parent.type === 'AssignmentExpression' || parent.type === 'ForInStatement' ||
+         parent.type === 'ForOfStatement') && parent.left === node) return true;
+    if (parent.type === 'UpdateExpression' && parent.argument === node) return true;
+    if (parent.type === 'UnaryExpression' && parent.operator === 'delete' &&
+        parent.argument === node) return true;
+    if (parent.type === 'ArrayPattern' || parent.type === 'ObjectPattern' ||
+        (parent.type === 'Property' && parent.value === node) ||
+        (parent.type === 'RestElement' && parent.argument === node) ||
+        (parent.type === 'AssignmentPattern' && parent.left === node)) {
+      node = parent;
+      continue;
+    }
+    return false;
+  }
+  return false;
+}
+
 function readUrlArgument(node) {
   if (node?.type !== 'NewExpression' || node.callee.type !== 'Identifier' || node.callee.name !== 'URL' ||
       node.arguments.length !== 2 || !moduleUrl(node.arguments[1])) return null;
@@ -259,7 +279,8 @@ function auditRuntime(ast, file, dependencies, root, files, inspectLinks, change
       }
     },
     MetaProperty(node, _state, ancestors) {
-      if (!moduleUrl(ancestors.at(-2))) fail('import.meta');
+      const member = ancestors.at(-2);
+      if (!moduleUrl(member) || isWriteTarget(member, ancestors.slice(0, -1))) fail('import.meta');
     },
     MemberExpression(node, _state, ancestors) {
       const property = node.computed ? literal(node.property) : node.property.name;
