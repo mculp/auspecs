@@ -6,6 +6,16 @@ Local runs and CI both pay for tests a change cannot affect. Auspecs aims to red
 
 The planner core and Node import provider are available for local plans. The [Chunky adapter contract](docs/adapters/chunky.md) supports audited local scopes. [Isolated check receipts](docs/isolated-checks.md) support local comparisons for checks with reviewed inputs.
 
+## Quick start
+
+```sh
+auspecs init --runner node   # or rspec, jest, vitest, playwright, pytest
+auspecs run                  # the first Node run is full and records what each test reads
+auspecs plan                 # later: what a change would run, and why
+```
+
+[Suites](docs/suites.md) covers the config, other languages, prediction, ranked fill, learning from misses, and use as a workflow step.
+
 ## Name and compatibility
 
 Auspecs was called Auspex before. The command is now `auspecs`. These keep the old name so existing callers work:
@@ -46,6 +56,7 @@ By default the CLI uses the merge base with `origin/main` and includes committed
 
 The Node provider follows static imports and re-exports, literal dynamic imports, and direct literal CommonJS calls. It checks local targets and workspace links with Node's default resolvers. Ordinary Node built-ins need no local edge. Loading or re-exporting the `module` or `process` built-in triggers a full-suite plan, as do opaque installed packages, indirect loader access, and Node startup settings such as `NODE_OPTIONS`. The inventory owner supplies read rules for filesystem reads, assets, and shared configuration, and full-suite rules for generated dependencies and repository-specific setup. Run `npm test` to verify the planner and CLI.
 
+- [Suites](docs/suites.md)
 - [Design](docs/design.md)
 - [Providers and policy](docs/providers.md)
 - [Validation](docs/validation.md)

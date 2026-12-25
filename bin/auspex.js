@@ -10,11 +10,13 @@ import { nodeImportGraph } from '../src/node-graph.js';
 import { createPlan } from '../src/planner.js';
 import { relativeGitPath } from '../src/repo-path.js';
 import { ciScopedImportGraph, readScope, scopedImportGraph } from '../src/scope.js';
+import { commands, main as suiteCommand } from '../src/suites/cli.js';
 
 const usage = 'Usage: auspecs [--dry | --json] [--root DIR] [--config FILE] ' +
   '[--base REF] [--at REF] [--use-isolated-checks [--isolated-cache DIR]]\n       or: auspecs [--dry | --json] [--root DIR] [--config FILE] ' +
   '--ci-event EVENT.json --ci-context CONTEXT.json' +
-  '\n       or: auspecs [--root DIR] --record-isolated-check TEST --inputs INPUTS.json [--isolated-cache DIR]';
+  '\n       or: auspecs [--root DIR] --record-isolated-check TEST --inputs INPUTS.json [--isolated-cache DIR]' +
+  '\n       or: auspecs run --help';
 const implementation = [
   import.meta.url,
   ...['ci-event.js', 'git.js', 'isolated-cache.js', 'isolated-checks.js', 'isolated-loopback.js', 'node-graph.js', 'planner.js', 'repo-path.js', 'scope.js']
@@ -172,9 +174,10 @@ async function main() {
   console.log(values.json ? JSON.stringify(plan, null, 2) : dry(plan));
 }
 
+const suite = commands.includes(process.argv[2]);
 try {
-  await main();
+  await (suite ? suiteCommand(process.argv.slice(2)) : main());
 } catch (error) {
   console.error(`auspecs: ${error.message}`);
-  process.exitCode = 1;
+  process.exitCode = suite ? 2 : 1;
 }
